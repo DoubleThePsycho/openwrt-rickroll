@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Runs at boot right after the firewall (START=19) and before netifd (START=20)
+# puts any SSID on air: if decoy networks are configured but the firewall is not
+# isolating them, their traffic is dropped until the rickroll service (START=99)
+# has sorted it out.
+
+START=19
+
+start() {
+	. /usr/libexec/rickroll/isolation.sh
+	decoy_configured || return 0
+	isolated && return 0
+	block_decoy
+	logger -t rickroll "the firewall is not isolating the configured decoy networks; blocking their traffic"
+}

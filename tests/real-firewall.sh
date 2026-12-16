@@ -4,10 +4,7 @@
 #   sudo tests/real-firewall.sh RULESET
 #
 # RULESET is the output of `fw4 print` on an OpenWrt system (router, VM or
-# container) where rickroll is applied with the default address and port, with
-# the zone tied to its device so fw4 can resolve it without netifd:
-#
-#   uci add_list firewall.rickroll_zone.device=br-rickroll && fw4 print
+# container) where rickroll is applied with the default address and port.
 #
 # Needs root, Linux network namespaces, nft, ip and python3. It builds two
 # throw-away namespaces (router and guest), loads the ruleset into the router

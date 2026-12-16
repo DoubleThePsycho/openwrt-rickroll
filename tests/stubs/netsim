@@ -1,0 +1,48 @@
+#!/bin/sh
+# Test helper shared by the wifi, initd and nft stubs: what netifd has on air,
+# what firewall ruleset is loaded, and whether the two ever fit together badly.
+#
+#   netsim netifd    netifd (re)reads the wireless config, staged changes included
+#                    (like the real one), and puts its interfaces on air
+#   netsim fw4       fw4 loads the COMMITTED firewall config
+#   netsim check     note it in run/exposed if a decoy SSID is on air while
+#                    nothing isolates it
+#
+# STUB_NETIFD_BLIND=1: netifd reads only the committed config.
+# STUB_NETIFD_STUCK=1: netifd accepts the reload but changes nothing.
+mkdir -p "$STUB_ROOT/run"
+here="$(dirname "$0")"
+air="$STUB_ROOT/run/netifd-wireless"
+fw="$STUB_ROOT/run/fw4"
+
+case "$1" in
+netifd)
+	[ "${STUB_NETIFD_STUCK:-0}" = 1 ] && exit 0
+	[ "${STUB_NETIFD_BLIND:-0}" = 1 ] && export UCI_COMMITTED_ONLY=1
+	: > "$air"
+	for s in $("$here/uci" -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		[ "$("$here/uci" -q get "wireless.$s.disabled")" = 1 ] && continue
+		printf '%s\t%s\t%s\n' "$("$here/uci" -q get "wireless.$s.device")" "$s" "$("$here/uci" -q get "wireless.$s.ssid")" >> "$air"
+	done
+	;;
+fw4)
+	export UCI_COMMITTED_ONLY=1
+	: > "$fw"
+	[ "$("$here/uci" -q get firewall.rickroll_zone.name)" = rickroll ] &&
+		[ "$("$here/uci" -q get firewall.rickroll_zone.device)" = br-rickroll ] &&
+		echo zone >> "$fw"
+	for s in $("$here/uci" -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=forwarding$/\1/p'); do
+		[ "$("$here/uci" -q get "firewall.$s.src")" = rickroll ] && echo forward >> "$fw"
+	done
+	# another zone claiming the bridge or its network
+	"$here/uci" -q show firewall | grep -v '^firewall\.rickroll_zone\.' |
+		grep -Eq "\.(device|network)=.*'(br-)?rickroll'" && echo shared >> "$fw"
+	;;
+esac
+
+if grep -q "	rickroll_ap" "$air" 2> /dev/null && [ ! -f "$STUB_ROOT/run/block" ]; then
+	if ! grep -qx zone "$fw" 2> /dev/null || grep -Eqx 'forward|shared' "$fw"; then
+		echo "after $1" >> "$STUB_ROOT/run/exposed"
+	fi
+fi
+exit 0

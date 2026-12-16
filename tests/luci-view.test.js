@@ -73,15 +73,41 @@ const page = run(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
 (async () => {
 	console.log('status list');
 	// pull renderStatus through load/render path
-	const data = [ null, 'One\nTwo\n', { enabled: 1, applied: 1, redirect: 1, web_up: 1, ssids: ['Alpha','Beta','Gamma'], visits: 3, media_present: 1 } ];
+	const data = [ null, 'One\nTwo\n', { enabled: 1, applied: 1, redirect: 1, web_up: 1, isolated: true, wireless_known: true, ssids: ['Alpha','Beta','Gamma'], visits: 3, media_present: 1 } ];
 	form.Map.prototype.__proto__ = null;
 	const out = await page.render.call({}, data);
 	const flat = JSON.stringify(out);
 	ok(flat.includes('"tag":"ul"') && (flat.match(/"tag":"li"/g) || []).length === 3, 'networks are rendered as a list (3 items)');
 	ok(!flat.includes('Alpha, Beta'), 'no comma separated string');
 	const trs = []; (function walk(n){ if (n && n.tag === 'tr') trs.push(n); (n && n.kids || []).forEach(k => k && typeof k === 'object' && walk(k)); })(out);
-	ok(trs.length === 4 && /border-top:0/.test(trs[0].attrs.style) && trs[0].kids.every(td => /border-top:0/.test(td.attrs.style)), 'first status row has no top border');
+	ok(trs.length === 5 && /border-top:0/.test(trs[0].attrs.style) && trs[0].kids.every(td => /border-top:0/.test(td.attrs.style)), 'first status row has no top border');
 	ok(trs.slice(1).every(t => !t.attrs.style && t.kids.every(td => !td.attrs.style)), 'other rows keep the theme separators');
+
+	console.log('requested versus actual state');
+	const statusRows = async st => {
+		const rows = [];
+		(function walk(n){ if (n && n.tag === 'tr') rows.push(text(n.kids[1])); (n && n.kids || []).forEach(k => k && typeof k === 'object' && walk(k)); })(await page.render.call({}, [ null, '', st ]));
+		return { setting: rows[0], state: rows[1], broadcasting: rows[2] };
+	};
+	const running = { enabled: true, installed: true, applied: true, redirect: true, web_up: true, isolated: true, blocked: false, wireless_known: true, ssids: [ 'Alpha' ] };
+	const is = async (change, setting, state, what) => {
+		const r = await statusRows(Object.assign({}, running, change));
+		ok(r.setting === setting && state.test(r.state), what + ' (' + r.setting + ' / ' + r.state + ')');
+		return r;
+	};
+	await is({}, 'Enabled', /^Running$/, 'all good');
+	let r = await is({ enabled: false }, 'Disabled', /^Still broadcasting: disabling has not completed$/, 'refused or failed disable is not reported as stopped');
+	ok(r.broadcasting === 'Alpha', 'and the networks on air are still listed');
+	await is({ enabled: false, installed: false, applied: false, redirect: false, web_up: false, isolated: false, ssids: [] }, 'Disabled', /^Stopped$/, 'fully removed');
+	await is({ enabled: false, ssids: [] }, 'Disabled', /not fully removed/, 'off air but leftovers');
+	await is({ ssids: [] }, 'Enabled', /^Not running$/, 'enabled, nothing on air');
+	await is({ applied: false }, 'Enabled', /^Broadcasting, but not fully set up$/, 'failed change while broadcasting');
+	await is({ isolated: false, blocked: true }, 'Enabled', /traffic .* is blocked$/, 'no isolation, blocked');
+	await is({ isolated: false, blocked: false }, 'Enabled', /WITHOUT firewall isolation$/, 'no isolation, not blocked');
+	r = await is({ wireless_known: false, ssids: [] }, 'Enabled', /^Unknown/, 'netifd not answering');
+	ok(r.broadcasting === 'Unknown', 'and the list does not claim that nothing is on air');
+	r = await statusRows({});
+	ok(r.setting === 'Unknown' && /^Unknown/.test(r.state), 'no status at all: nothing is claimed');
 
 	// find the option classes via a second render capturing the map
 	let map; const OrigMap = form.Map; form.Map = class extends OrigMap { constructor(...a){ super(...a); map = this; } };

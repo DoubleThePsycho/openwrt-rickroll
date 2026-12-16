@@ -16,22 +16,47 @@ var UPLOAD_PREFIX = UPLOAD_DIR + '/rickroll-upload-';
 var RENDER_CMD = '/usr/libexec/rickroll/render';
 var MAX_NAME_BYTES = 32;
 
-function yesNo(v) {
-	return v ? _('Yes') : _('No');
-}
-
 function loadStatus() {
 	return L.resolveDefault(fs.exec_direct(STATUS_CMD, [], 'json'), {});
+}
+
+/*
+ * What is actually the case, as opposed to what was asked for: a refused or
+ * failed change leaves whatever was broadcasting on air.
+ */
+function describeState(st) {
+	var onAir = !!(st.ssids && st.ssids.length);
+
+	/* no status at all, or netifd did not answer */
+	if (!st.wireless_known)
+		return _('Unknown (the wireless status could not be read)');
+
+	if (onAir && !st.isolated)
+		return st.blocked
+			? _('Broadcasting without firewall isolation: traffic from these networks is blocked')
+			: _('Broadcasting WITHOUT firewall isolation');
+
+	if (!st.enabled) {
+		if (onAir)
+			return _('Still broadcasting: disabling has not completed');
+		return st.installed ? _('Not broadcasting, but not fully removed yet') : _('Stopped');
+	}
+
+	if (!onAir)
+		return _('Not running');
+
+	return (st.applied && st.redirect && st.web_up) ? _('Running') : _('Broadcasting, but not fully set up');
 }
 
 function renderStatus(st) {
 	var ssids = (st.ssids && st.ssids.length)
 		? E('ul', { 'style': 'margin:0; padding-left:1.2em' },
 			st.ssids.map(function(name) { return E('li', {}, name); }))
-		: '-';
+		: (st.wireless_known ? '-' : _('Unknown'));
 
 	var rows = [
-		[ _('Running'), yesNo(st.enabled && st.applied && st.redirect && st.web_up && st.ssids && st.ssids.length > 0) ],
+		[ _('Setting'), st.enabled == null ? _('Unknown') : (st.enabled ? _('Enabled') : _('Disabled')) ],
+		[ _('State'), describeState(st) ],
 		[ _('Broadcasting'), ssids ],
 		[ _('Devices seen since boot'), String(st.visits || 0) ],
 		[ _('Video file'), st.media_present ? _('Found') : _('Missing') ]

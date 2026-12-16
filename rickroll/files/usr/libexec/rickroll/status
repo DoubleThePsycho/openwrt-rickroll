@@ -1,7 +1,10 @@
 #!/bin/sh
-# Print a JSON status document for the LuCI status panel.
+# Print a JSON status document for the LuCI status panel. "enabled" is what was
+# asked for; the rest is what is actually the case, whether or not the last
+# change went through.
 
 . /usr/share/libubox/jshn.sh
+. "$(dirname "$0")/isolation.sh"
 
 STATE=/tmp/rickroll
 
@@ -18,22 +21,26 @@ prefix="${ip%.*}."
 
 json_init
 json_add_boolean enabled "$([ "$(get enabled 0)" = 1 ] && echo 1 || echo 0)"
+# Anything of ours still in the network config?
+json_add_boolean installed "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && echo 1 || echo 0)"
 # Applied: our sections are there and the last run that changed them succeeded.
 json_add_boolean applied "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && [ -f /etc/rickroll/applied.sig ] && echo 1 || echo 0)"
 json_add_boolean redirect "$([ -n "$(uci -q get firewall.rickroll_http)" ] && echo 1 || echo 0)"
 json_add_boolean web_up "$(netstat -ln 2> /dev/null | grep -q "$ip:$port " && echo 1 || echo 0)"
 
-# What netifd really has on air (the committed names can differ, see rotate).
-radio="$(get radio radio0)"
-wireless="$(ubus call network.wireless status 2> /dev/null)"
-on_air() { jsonfilter -s "$wireless" -e "@['$radio']$1" 2> /dev/null; }
+json_add_boolean isolated "$(isolated && echo 1 || echo 0)"
+json_add_boolean blocked "$(blocked && echo 1 || echo 0)"
+
+# What netifd really has on air, whatever the config says (the committed names
+# can differ, see rotate, and a failed change can leave networks broadcasting).
+if names="$(decoy_ssids)"; then known=1; else known=0; fi
+json_add_boolean wireless_known "$known"
 json_add_array ssids
-if [ -n "$wireless" ] && [ "$(on_air .up)" = true ]; then
-	for s in $(uci -q show wireless | sed -n 's/^wireless\.\(rickroll_ap[0-9]*\)=wifi-iface$/\1/p' | sort -V); do
-		iface=".interfaces[@.section=\"$s\"]"
-		[ -n "$(on_air "$iface.ifname")" ] && json_add_string "" "$(on_air "$iface.config.ssid")"
-	done
-fi
+while IFS= read -r name; do
+	[ -n "$name" ] && json_add_string "" "$name"
+done << EOF
+$names
+EOF
 json_close_array
 
 # Why the last apply / remove did not (fully) work, if it did not.

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test stub for `fw4 -q check`: STUB_FW_CHECK_FAIL=1 says the configuration does
+# not load.
+[ "$*" = "-q check" ] || { echo "fw4 stub: unexpected arguments: $*" >&2; exit 2; }
+[ "${STUB_FW_CHECK_FAIL:-0}" != 1 ]

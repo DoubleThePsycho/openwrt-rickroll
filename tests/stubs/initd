@@ -13,4 +13,11 @@ opennds:stop)
 	rm -f "$STUB_ROOT/run/opennds"
 	;;
 esac
+# A network reload applies the wireless config too, and a firewall reload loads
+# the ruleset. STUB_FW_NOLOAD=1: like the real fw4 with a ruleset that does not
+# load, the reload says it succeeded but the old ruleset stays.
+case "$svc:$1" in
+network:reload) "$STUB_DIR/netsim" netifd ;;
+firewall:reload) [ "${STUB_FW_NOLOAD:-0}" = 1 ] || "$STUB_DIR/netsim" fw4 ;;
+esac
 exit 0

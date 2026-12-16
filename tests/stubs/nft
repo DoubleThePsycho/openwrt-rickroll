@@ -1,0 +1,54 @@
+#!/bin/sh
+# Test stub for `nft`: lists the chains of the ruleset the netsim "fw4" loaded
+# (same shape as fw4's real output), and keeps the package's own block table.
+# STUB_NFT_FAIL=1 makes loading the block table fail.
+fw="$STUB_ROOT/run/fw4"
+zone() { grep -qx zone "$fw" 2> /dev/null; }
+
+case "$*" in
+"list chain inet fw4 input" | "list chain inet fw4 forward")
+	echo "table inet fw4 {"
+	echo "	chain $5 {"
+	if grep -qx shared "$fw" 2> /dev/null; then
+		echo "		iifname { \"br-lan\", \"br-rickroll\" } jump ${5}_lan comment \"!fw4: Handle lan traffic\""
+	else
+		echo "		iifname \"br-lan\" jump ${5}_lan comment \"!fw4: Handle lan traffic\""
+	fi
+	zone && echo "		iifname \"br-rickroll\" jump ${5}_rickroll comment \"!fw4: Handle rickroll IPv4/IPv6 $5 traffic\""
+	echo "		jump handle_reject"
+	echo "	}"
+	echo "}"
+	;;
+"list chain inet fw4 input_rickroll")
+	zone || exit 1
+	echo 'udp dport 67 counter packets 0 bytes 0 accept comment "!fw4: Rickroll-DHCP"'
+	echo 'ct status dnat accept comment "!fw4: Accept port redirections"'
+	echo 'jump reject_from_rickroll'
+	;;
+"list chain inet fw4 forward_rickroll")
+	zone || exit 1
+	echo 'ct status dnat accept comment "!fw4: Accept port forwards"'
+	grep -qx forward "$fw" && echo 'jump accept_to_lan comment "!fw4: Accept rickroll to lan forwarding"'
+	echo 'jump reject_to_rickroll'
+	;;
+"-f -")
+	cat > /dev/null
+	[ "${STUB_NFT_FAIL:-0}" = 1 ] && exit 1
+	mkdir -p "$STUB_ROOT/run"
+	[ -f "$STUB_ROOT/run/block" ] || echo "nft block" >> "$STUB_ROOT/calls.log"
+	: > "$STUB_ROOT/run/block"
+	;;
+"list table inet rickroll_block")
+	[ -f "$STUB_ROOT/run/block" ]
+	;;
+"delete table inet rickroll_block")
+	[ -f "$STUB_ROOT/run/block" ] || exit 1
+	rm -f "$STUB_ROOT/run/block"
+	echo "nft unblock" >> "$STUB_ROOT/calls.log"
+	"$(dirname "$0")/netsim" check
+	;;
+*)
+	echo "nft stub: unexpected arguments: $*" >&2
+	exit 1
+	;;
+esac

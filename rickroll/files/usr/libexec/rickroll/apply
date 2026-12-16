@@ -32,9 +32,15 @@
 #    validated before the first uci change; a refused run leaves the working
 #    setup alone.
 #  * One operation at a time: apply, remove and rotate share a lock.
+#  * SSIDs are only added to a firewall that is seen to isolate them, and are
+#    taken off air before that isolation is removed. If it goes missing anyway,
+#    the decoy traffic is blocked (see isolation.sh).
+#  * The portal page and video being served are only replaced after a run that
+#    succeeded.
 
 STATE=/tmp/rickroll
 WWW=$STATE/www
+NEXT=$STATE/next # the portal page is prepared here, see publish_portal
 SIG=/etc/rickroll/applied.sig
 PENDING=$STATE/reload_pending
 PROBLEM=$STATE/problem
@@ -500,16 +506,21 @@ reload_one() {
 		/etc/init.d/odhcpd reload > /dev/null 2>&1
 		return 0
 		;;
-	firewall) /etc/init.d/firewall reload ;;
+	firewall)
+		# "reload" exits 0 even if the ruleset does not load; "check" does not.
+		fw4 -q check && /etc/init.d/firewall reload
+		;;
 	uhttpd) /etc/init.d/uhttpd reload ;;
 	cron) /etc/init.d/cron restart > /dev/null 2>&1 ;;
 	esac
 }
 
+# reload_pending [SERVICE...] (default: everything that is waiting)
 reload_pending() {
 	local c rc=0
 	[ -f "$PENDING" ] || return 0
-	for c in $PACKAGES cron; do
+	[ $# -gt 0 ] || set -- $PACKAGES cron
+	for c in "$@"; do
 		grep -qx "$c" "$PENDING" || continue
 		# 9>&-: whatever a reload starts must not inherit our lock.
 		if reload_one "$c" 9>&-; then
@@ -524,6 +535,13 @@ reload_pending() {
 
 # --- removal ------------------------------------------------------------
 
+remove_wifi() {
+	local s
+	for s in $(managed_wifi); do
+		owned "wireless.$s" && u -q delete "wireless.$s"
+	done
+}
+
 remove_uci() {
 	local s entry
 	# The main dnsmasq section is shared with the LAN, and a hand-built setup may
@@ -534,9 +552,7 @@ remove_uci() {
 		[ -n "$entry" ] && RICKROLL_ADDRS="$RICKROLL_ADDRS $entry" && u -q del_list "dhcp.@dnsmasq[0].address=$entry"
 		u -q del_list 'dhcp.@dnsmasq[0].interface=rickroll'
 	fi
-	for s in $(managed_wifi); do
-		owned "wireless.$s" && u -q delete "wireless.$s"
-	done
+	remove_wifi
 	for s in $SECTIONS; do
 		uci -q get "$s" > /dev/null && owned "$s" && u -q delete "$s"
 	done
@@ -573,32 +589,15 @@ cron_update() {
 
 # --- creation -----------------------------------------------------------
 
-apply_uci() {
-	local ip count radio isolate maxc i s port host
+# The decoy SSIDs (names are filled in by rotate).
+add_wifi() {
+	local count radio isolate maxc i s
 
-	ip="$(get ipaddr 192.168.253.1)"
 	count="$(get ssid_count 3)"
 	radio="$(get radio radio0)"
 	isolate="$(get isolate 1)"
 	maxc="$(get max_clients 0)"
-	port="$(get portal_port 2080)"
-	host="$(get portal_hostname "")"
 
-	remove_uci
-
-	# network
-	u set network.rickroll_dev=device
-	u set network.rickroll_dev.type=bridge
-	u set network.rickroll_dev.name=br-rickroll
-	u set network.rickroll_dev.bridge_empty=1
-	u set network.rickroll_dev.rickroll_managed=1
-	u set network.rickroll=interface
-	u set network.rickroll.proto=static
-	u set network.rickroll.device=br-rickroll
-	u set network.rickroll.ipaddr="$ip/24"
-	u set network.rickroll.rickroll_managed=1
-
-	# wireless (SSIDs are filled in by rotate)
 	i=1
 	while [ "$i" -le "$count" ]; do
 		s="wireless.rickroll_ap$i"
@@ -618,6 +617,31 @@ apply_uci() {
 		i=$((i + 1))
 	done
 	"$LIBEXEC/rotate" stage || { log "failed to choose the network names"; UCI_FAILED=1; }
+}
+
+# apply_uci WIFI -> stage everything; the SSIDs only if WIFI is 1.
+apply_uci() {
+	local ip port host
+
+	ip="$(get ipaddr 192.168.253.1)"
+	port="$(get portal_port 2080)"
+	host="$(get portal_hostname "")"
+
+	remove_uci
+
+	# network
+	u set network.rickroll_dev=device
+	u set network.rickroll_dev.type=bridge
+	u set network.rickroll_dev.name=br-rickroll
+	u set network.rickroll_dev.bridge_empty=1
+	u set network.rickroll_dev.rickroll_managed=1
+	u set network.rickroll=interface
+	u set network.rickroll.proto=static
+	u set network.rickroll.device=br-rickroll
+	u set network.rickroll.ipaddr="$ip/24"
+	u set network.rickroll.rickroll_managed=1
+
+	[ "$1" = 1 ] && add_wifi
 
 	# dhcp / dns (normal DNS: nothing is faked, the redirect below does the work)
 	u set dhcp.rickroll=dhcp
@@ -646,6 +670,9 @@ apply_uci() {
 	u set firewall.rickroll_zone.output=ACCEPT
 	u set firewall.rickroll_zone.forward=REJECT
 	u add_list firewall.rickroll_zone.network=rickroll
+	# By device too: fw4 then has the rules loaded before netifd has created the
+	# interface (at boot, and on first activation).
+	u add_list firewall.rickroll_zone.device=br-rickroll
 
 	u set firewall.rickroll_dhcp=rule
 	u set firewall.rickroll_dhcp.name=Rickroll-DHCP
@@ -693,10 +720,12 @@ apply_uci() {
 	u set uhttpd.rickroll.rickroll_managed=1
 }
 
+# Prepare the portal page, its redirect handler and the video record in $NEXT.
+# Nothing that is being served changes yet.
 render_portal() {
 	local rc
-	mkdir -p "$STATE" || return 1
-	"$LIBEXEC/render" "$WWW" "$TEMPLATE" \
+	mkdir -p "$WWW" "$NEXT" || return 1
+	"$LIBEXEC/render" "$NEXT/www" "$TEMPLATE" \
 		"$(get portal_title 'Free Wi-Fi')" \
 		"$(get portal_text 'Your connection requires verification.')" \
 		"$(get portal_button 'Continue to Internet')" \
@@ -708,6 +737,19 @@ render_portal() {
 	2 | 3) log "no usable video file (media_path='$(get media_path "")'); the portal page will show an error instead of video" ;;
 	*) log "failed to write the portal page"; return 1 ;;
 	esac
+}
+
+# Start serving what render_portal prepared.
+publish_portal() {
+	mkdir -p "$WWW/cgi-bin" &&
+		if [ -f "$NEXT/media.path" ]; then
+			mv -f "$NEXT/media.path" "$STATE/media.path"
+		else
+			rm -f "$STATE/media.path"
+		fi &&
+		mv -f "$NEXT/www/cgi-bin/portal" "$WWW/cgi-bin/portal" &&
+		mv -f "$NEXT/www/index.html" "$WWW/index.html" ||
+		{ log "failed to publish the portal page"; return 1; }
 }
 
 # Uploads get a new name each time (see the LuCI page), so a replacement never
@@ -741,25 +783,84 @@ signature() {
 	} | md5sum | cut -d' ' -f1
 }
 
+wait_off_air() {
+	local tries="${RICKROLL_VERIFY_TRIES:-15}"
+	while ! decoy_off_air; do
+		tries=$((tries - 1))
+		[ "$tries" -gt 0 ] || return 1
+		sleep "${RICKROLL_VERIFY_SLEEP:-2}" 9>&-
+	done
+}
+
+# Teardown order matters: the SSIDs go first, and their isolation (firewall zone,
+# network) stays until netifd confirms that none of them is on air.
 do_remove() {
+	local managed=0 air
 	ENABLED=0
 	UCI_FAILED=0
-	# Also before retrying a reload that failed earlier: a reload activates
-	# whatever is pending.
-	if have_managed || [ -s "$PENDING" ]; then
+	have_managed && managed=1
+	air="$(decoy_ssids)"
+
+	if [ "$managed" = 1 ] || [ -s "$PENDING" ] || [ -n "$air" ]; then
+		# Also before retrying a reload that failed earlier: a reload activates
+		# whatever is pending.
 		no_foreign_changes || return 1
+
+		if [ "$managed" = 1 ]; then
+			rm -f "$SIG"
+			remove_wifi
+			[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+			commit_changes wireless || { discard; return 1; }
+		fi
+		[ -z "$air" ] || need_reload wireless || return 1
+		reload_pending wireless && wait_off_air || {
+			log "failed: cannot confirm that the decoy networks are off air; their firewall and network settings are left in place. Try again once 'wifi reload' works"
+			return 1
+		}
 	fi
-	if have_managed; then
-		rm -f "$SIG"
+
+	if [ "$managed" = 1 ]; then
 		remove_uci
 		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
 		# network last: it carries the marker that identifies the rest as ours.
-		commit_changes wireless firewall uhttpd dhcp network || { discard; return 1; }
+		commit_changes firewall uhttpd dhcp network || { discard; return 1; }
 	fi
 	cron_update || return 1
 	reload_pending || return 1
 	# Leave nothing behind in RAM either: web root, video record, visit counter.
 	rm -rf "$STATE" "$SIG" "$VIDEO_RECORD" "$TEARDOWN_COPY"
+}
+
+require_isolation() {
+	isolated && return 0
+	log "failed: the firewall is not isolating the decoy network, so it is not activated (see 'fw4 check' and 'logread -e fw4'; no other firewall zone may hold the decoy interface, and nothing may be forwarded from the zone 'rickroll')"
+	return 1
+}
+
+# Make the system match the (already checked) configuration.
+activate() {
+	local wifi=1
+	# Not isolating now (first activation, or something is wrong): set up
+	# everything else first, check the result, and only then add the SSIDs.
+	# This also takes SSIDs that are on air without isolation down.
+	isolated || wifi=0
+
+	UCI_FAILED=0
+	apply_uci "$wifi"
+	[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+	# network first (it carries the marker), wireless last (SSIDs appear only
+	# once everything they rely on is saved).
+	commit_changes network firewall dhcp uhttpd wireless || { discard; return 1; }
+	cron_update && reload_pending || return 1
+	require_isolation || return 1
+
+	if [ "$wifi" = 0 ]; then
+		add_wifi
+		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+		commit_changes wireless || { discard; return 1; }
+		reload_pending || return 1
+		require_isolation || return 1
+	fi
 }
 
 do_apply() {
@@ -768,25 +869,41 @@ do_apply() {
 	conflicts || return 1
 	sig="$(signature)"
 	[ -z "$FORCE" ] && [ -f "$SIG" ] && [ "$(cat "$SIG")" = "$sig" ] &&
-		[ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && changing=0
-	[ "$changing" = 0 ] || no_foreign_changes || return 1
+		[ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && isolated && changing=0
+	if [ "$changing" = 1 ]; then
+		no_foreign_changes || return 1
+		# A firewall config that does not load would leave our zone out of it.
+		fw4 -q check ||
+			{ log "refusing to apply: the firewall configuration does not load (see 'fw4 check')"; return 1; }
+	fi
 
 	render_portal || { rm -f "$SIG"; return 1; }
 
 	if [ "$changing" = 1 ]; then
 		rm -f "$SIG" # not "applied" again until everything below has worked
-		UCI_FAILED=0
-		apply_uci
-		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
-		# network first (it carries the marker), wireless last (SSIDs appear only
-		# once everything they rely on is saved).
-		commit_changes network firewall dhcp uhttpd wireless || { discard; return 1; }
-	fi
-	cron_update && reload_pending || { rm -f "$SIG"; return 1; }
-	if [ "$changing" = 1 ]; then
+		activate || {
+			# A failed run does not replace the page and video being served.
+			# Only if nothing is served yet, provide it.
+			[ -e "$WWW/index.html" ] || publish_portal
+			return 1
+		}
+		publish_portal || return 1
 		echo "$sig" > "$SIG" || { rm -f "$SIG"; log "failed to record the applied configuration"; return 1; }
+	else
+		# The same configuration as applied (typically: after a reboot).
+		publish_portal && cron_update && reload_pending || { rm -f "$SIG"; return 1; }
 	fi
 	prune_uploads
+}
+
+# Whatever happened: nothing joinable is left without isolation.
+finish() {
+	enforce_isolation && return
+	if blocked; then
+		log "failed: the decoy networks are not isolated by the firewall; all their traffic is blocked until they are"
+	else
+		log "failed: the decoy networks are not isolated by the firewall, and blocking their traffic failed too"
+	fi
 }
 
 # --- main ---------------------------------------------------------------
@@ -805,9 +922,12 @@ esac
 
 # Only one apply / remove / rotation at a time (see lock.sh).
 . "$LIBEXEC/lock.sh"
+. "$LIBEXEC/isolation.sh"
 take_lock || exit 1
 rm -f "$PROBLEM"
 find_marker
+enforce_isolation
+trap finish EXIT
 
 if [ "$MODE" = apply ]; then
 	# An unreadable or nonsensical master switch must never read as "disabled":

@@ -20,7 +20,9 @@
 # that differ.
 #
 # Nothing is done while /etc/config/wireless has uncommitted changes that are not
-# ours: a reload would activate them and a commit would save them.
+# ours: a reload would activate them and a commit would save them. Nor while the
+# firewall is not isolating the decoy network (see isolation.sh): the reload
+# would put the SSIDs on air.
 #
 # Only one rotation / apply / remove runs at a time (see lock.sh).
 
@@ -43,6 +45,7 @@ fail() {
 
 # Not while apply (or another rotation) is changing the same config and radio.
 . /usr/libexec/rickroll/lock.sh
+. /usr/libexec/rickroll/isolation.sh
 take_lock || { echo "rotate: another rickroll operation is running" >&2; exit 1; }
 
 [ "$(get enabled 0)" = 1 ] || { echo "rotate: rickroll is not enabled" >&2; exit 2; }
@@ -65,6 +68,9 @@ case "$radio" in
 esac
 [ "$MODE" = stage ] || [ -z "$(foreign_changes wireless)" ] ||
 	fail "/etc/config/wireless has uncommitted changes that rickroll did not make; not rotating"
+
+[ "$MODE" = stage ] || enforce_isolation ||
+	fail "the firewall is not isolating the decoy network; not rotating"
 
 mkdir -p "$TMP" || fail "cannot create $TMP"
 

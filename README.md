@@ -12,7 +12,7 @@ plays a video you supply.
 
 | Path | What |
 |---|---|
-| `rickroll/` | Core package: init script, UCI config, apply/rotate/render/status scripts, DHCP hook, portal template, default name list |
+| `rickroll/` | Core package: init script, boot-time isolation guard, UCI config, apply/rotate/render/status scripts, DHCP hook, portal template, default name list |
 | `luci-app-rickroll/` | LuCI settings page (Services -> Rickroll) |
 | `tests/` | `run.sh`: stub-based test harness. `luci-view.test.js`, `portal.test.js`: LuCI and portal page logic under Node. `real-range.sh`: video handler test against a real uhttpd. `real-firewall.sh`: what a guest can reach, with a real fw4 ruleset |
 
@@ -40,11 +40,11 @@ the LAN.
 | Windows 11 laptop | Joins, the tray shows "Action needed / no internet - Open browser and connect", the portal opens, the video plays. |
 | iOS, iPadOS, macOS | **Not tested** (no such devices). The video handler answers byte-range requests because Safari needs them, and that part is tested against a real uhttpd, but the real captive sheets have not been seen. |
 
-### The current versions: `rickroll` 0.1.0-r3 with `luci-app-rickroll` 0.1.0-r4, local tests only
+### The current versions: `rickroll` 0.1.0-r4 with `luci-app-rickroll` 0.1.0-r5, local tests only
 
 **These have not been installed on the router, and no phone or laptop has joined a network they
-set up.** They change how `apply`, rotation, uploads, the portal page and the firewall rules
-work. They have been tested with:
+set up.** They change how `apply`, rotation, uploads, the portal page, the firewall rules and
+activation and removal work. They have been tested with:
 
 * the [stub test suite](#tests) and the Node tests;
 * the built packages in an OpenWrt 25.12.5 x86_64 container with real `uci`, `apk`, `procd`,
@@ -73,13 +73,18 @@ page in a browser.
   DNS, guests join but see no sign-in pop-up.
 * **HTTPS to anywhere is refused**, on purpose: guests get no internet. A phone's HTTPS probes fail
   and it falls back on the plain-HTTP ones, which is what triggers the sign-in page.
+* **Isolation is checked at points in time, not continuously.** `apply`, every scheduled or
+  manual rotation and the boot sequence check it (see [Isolation](#isolation-it-fails-closed)).
+  If the firewall is stopped or changed by other means, nothing reacts until the next of those;
+  with `rotate_interval 0` that is the next `apply` or reboot.
 * **Uncommitted `uci` changes block it.** While `network`, `wireless`, `dhcp`, `firewall` or
   `uhttpd` has a pending change that rickroll did not make, it will not apply *or remove*
   anything (and with a pending `wireless` change it will not rotate). Commit or revert the change.
   LuCI's own "unsaved changes" are kept per browser session and do not count.
 * **Not every failure is visible.** A failed `uci` write, commit or reload command is reported
   and retried, but some OpenWrt init scripts return success even if the service then fails to
-  start.
+  start. (`fw4 reload` is one: it succeeds even when the ruleset does not load, so the package
+  runs `fw4 check` first and inspects the loaded ruleset afterwards.)
 * **A failed teardown cannot stop `apk`.** See [Uninstalling](#uninstalling).
 * **The portal port.** `apply` refuses a `portal_port` another service uses. A service installed
   later that listens on every address, and starts before the decoy interface is up, could take
@@ -122,10 +127,15 @@ touched). Otherwise:
   refuses the configuration (below), the previous setup keeps running and the status block shows
   why under "Last problem".
 
+The status block keeps what was asked for apart from what is the case: **Setting** is the saved
+on/off switch, **State** is what the router is really doing (running, stopped, not running,
+still broadcasting although disabled, broadcasting without firewall isolation, or unknown), and
+**Broadcasting** lists the decoy networks netifd has on air, whatever the settings say by now.
+
 **Rotate now**, under the name list, changes the names immediately using what is already saved;
 it does not save your edits. It reports failure if the radio does not end up with the new names.
 
-The status block shows the networks netifd really has on air. Everything else lives only in
+Everything else lives only in
 `/etc/config/rickroll`, with defaults that work: name order (`ssid_order`: `random` or
 `listed`), client isolation (`isolate`), per-network client cap (`max_clients`), whether
 rotation also writes to storage (`rotate_persist`, default 0), the decoy network's address and
@@ -174,7 +184,34 @@ the few values it uses.
 * It never commits, reverts or activates uncommitted `uci` changes made by someone else; it
   refuses instead. While disabled, with nothing installed, it changes nothing at all.
 * A run is recorded as applied only if every `uci` write, commit and reload succeeded. Otherwise
-  it says so, the status shows "not running", and the next run does it again.
+  it says so, the status shows it, and the next run does it again.
+* The portal page and video being served are replaced only by a run that succeeded. A failed
+  change leaves the previous ones in place. (After a reboot there is nothing in RAM to keep, so
+  the current settings' page is served even if that run fails.)
+
+### Isolation: it fails closed
+
+The decoy SSIDs are open to anyone, so they are only useful to a guest if the firewall keeps
+that guest away from everything else.
+
+* **Activation.** Before SSIDs are added, the *loaded* firewall ruleset must show `br-rickroll`
+  in the zone `rickroll` and no other, rejecting by default, with no forwarding and no rule letting
+  it through to another network. The first activation therefore sets up the network and firewall, checks, and only then
+  adds the wireless interfaces. If the firewall does not load, nothing is broadcast.
+* **Lost later.** If `apply` or a rotation finds the isolation gone, it drops all traffic of
+  `br-rickroll` with a small nft table of its own (`inet rickroll_block`), which needs no `uci`
+  change. `apply` also takes the SSIDs off air and only brings them back once the check passes.
+  A rotation refuses to reload the radio.
+* **Boot.** `/etc/init.d/rickroll-guard` runs after the firewall and before the network starts,
+  and blocks the decoy traffic if configured SSIDs would come up without isolation.
+* **Disabling and uninstalling.** The SSIDs are removed first. The firewall zone and network stay
+  until netifd confirms that no decoy network is on air; if it cannot (the radio reload fails,
+  netifd does not answer), the teardown stops there and says so.
+
+The check reads fw4's ruleset, so a router with another firewall will never activate. A
+forwarding or an accept rule from the zone `rickroll` to another network counts as missing
+isolation, and so does adding the decoy interface to a second zone (for example with "assign
+firewall zone" in LuCI).
 
 ### Locking
 
@@ -182,6 +219,8 @@ the few values it uses.
 (`/tmp/rickroll.flock`). They run one after another, never at the same time: a second operation
 waits (up to 3 minutes; 10 seconds for Rotate now) and then gives up with a message. The kernel
 releases the lock when its holder ends, however it ends, so there is no stale lock to clean up.
+`flock` needs no extra package: it is part of stock OpenWrt's BusyBox, and procd's own service
+scripts use it (checked on 24.10 and 25.12 images).
 
 ## The video
 
@@ -335,8 +374,10 @@ node tests/portal.test.js    # the portal page's script
 `tests/run.sh` runs the real, unmodified scripts in a throw-away fake root filesystem. It
 rewrites their absolute paths into the sandbox and puts stubs first on `PATH`: a small `uci`
 clone (`tests/stubs/uci.py`, which reads and writes real UCI files and tracks staged versus
-committed changes), plus fake `logger`, `wifi`, `ubus`, `jsonfilter`, `ip`, `pidof`, `netstat`,
-`jshn.sh` and `/etc/init.d/*` that record what was called. Failures of `uci`, the reloads and the
+committed changes), plus fake `logger`, `wifi`, `ubus`, `jsonfilter`, `ip`, `nft`, `fw4`,
+`pidof`, `netstat`, `jshn.sh` and `/etc/init.d/*` that record what was called. They model what is
+on air and what firewall ruleset is loaded, and note any moment a decoy SSID is on air without
+isolation. Failures of `uci`, the reloads and the
 radio can be injected. It covers enabling, no-op re-applies, setting
 changes, rotation and the `#` placeholder (including that rotation leaves the committed
 config untouched, and falls back to a commit if netifd does not take the staged names),
@@ -347,13 +388,15 @@ for the validation and safety behaviour cover: the validation list above; other 
 changes surviving untouched; failed writes, commits and reloads, and their retry; a failed
 teardown during uninstall; `enabled` values; firewall ownership and upgrade; the portal port;
 rotation against what is really on air; video rules and replacement; the lock (busy, killed
-holder, waiting, many contenders) and removal leaving nothing behind.
-The suite currently has **1,261 assertions**.
+holder, waiting, many contenders) and removal leaving nothing behind; a firewall that does not
+load, at activation and later; teardown order; requested versus actual status; and the portal
+being served after a failed change.
+The suite currently has **1,421 assertions**.
 
 The tests contain no machine-specific paths; they need `bash`, a POSIX `sh`, `flock`, `python3`
 (or `PYTHON=...`) and standard tools, so run them on Linux (Git Bash on Windows has no `flock`).
 Symbolic-link and named-pipe cases are skipped where the platform cannot create them. A run takes
-on the order of 12 minutes (each fake `uci` call is a Python start-up). To mimic the router, run it with BusyBox's shell and applets:
+roughly 10 to 20 minutes (each fake `uci` call is a Python start-up). To mimic the router, run it with BusyBox's shell and applets:
 
 ```sh
 mkdir bb; for a in awk sed grep tr cut sort head tail wc cmp md5sum basename dirname cat date uniq readlink; do
@@ -387,7 +430,7 @@ The packages are not in any feed yet; install the two `.apk` files you built (se
 ```sh
 apk update
 apk upgrade uhttpd uhttpd-mod-ubus     # keep these at the same version as the plugin below
-apk add --allow-untrusted ./rickroll-0.1.0-r3.apk ./luci-app-rickroll-0.1.0-r4.apk
+apk add --allow-untrusted ./rickroll-0.1.0-r4.apk ./luci-app-rickroll-0.1.0-r5.apk
 ```
 
 `--allow-untrusted` is needed because the local packages are unsigned. The package depends on
@@ -414,7 +457,8 @@ networks, bridge, firewall zone, web instance, DHCP entries, cron line and the f
 * Your video. The package never deletes it; it lives wherever `media_path` points
   (normally `/etc/luci-uploads/`).
 
-**If the teardown fails** (other uncommitted changes, a failed commit or reload), the package's
+**If the teardown fails** (other uncommitted changes, a failed commit or reload, SSIDs that
+cannot be confirmed off air), the package's
 pre-removal script reports `TEARDOWN FAILED` and apk prints an `ERROR`, but **apk removes the
 package anyway and still exits 0**. The decoy is then still configured, so the script first copies
 what is needed to `/etc/rickroll/teardown`. Fix the cause (`logread -e rickroll`), then run

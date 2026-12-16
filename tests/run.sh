@@ -92,12 +92,13 @@ new_sandbox() {
 		cp "$HERE/stubs/initd" "$ROOT/etc/init.d/$s"
 		chmod +x "$ROOT/etc/init.d/$s"
 	done
+	export STUB_DIR="$HERE/stubs"
 	echo "11111111-1111-1111-1111-111111111111" > "$ROOT/proc/sys/kernel/random/uuid"
 	: > "$ROOT/calls.log"
 	: > "$ROOT/syslog"
 
 	# Point absolute paths inside the scripts under test at the sandbox.
-	for f in "$ROOT"/usr/libexec/rickroll/* "$ROOT/etc/hotplug.d/dhcp/95-rickroll"; do
+	for f in "$ROOT"/usr/libexec/rickroll/* "$ROOT/etc/hotplug.d/dhcp/95-rickroll" "$ROOT/etc/init.d/rickroll-guard"; do
 		sed -E -i "s#(^|[^A-Za-z0-9_./-])/(etc|usr|tmp|proc)/#\\1$ROOT/\\2/#g" "$f"
 		# BusyBox ash runs its own logger/pidof/netstat applets without consulting
 		# PATH, which would bypass our stubs; call the stubs by absolute path there.
@@ -1353,6 +1354,7 @@ new_sandbox prerm
 sed -n '/^define Package\/rickroll\/prerm$/,/^endef$/p' "$REPO/rickroll/Makefile" | sed '1d;$d;s/\$\$/$/g' > "$ROOT/prerm"
 printf '#!/bin/sh\necho "disable" >> "%s/calls.log"\n' "$ROOT" > "$ROOT/etc/init.d/rickroll"
 sed -i -E "s#(^|[^A-Za-z0-9_./-])/(etc|usr)/#\\1$ROOT/\\2/#g" "$ROOT/prerm"
+printf '#!/bin/sh\necho "guard disable" >> "%s/calls.log"\n' "$ROOT" > "$ROOT/etc/init.d/rickroll-guard"
 chmod +x "$ROOT/etc/init.d/rickroll"
 enable
 run_apply apply
@@ -1375,6 +1377,7 @@ run_apply apply
 $SH "$ROOT/prerm" > "$ROOT/out.txt" 2>&1
 eq "teardown worked: prerm succeeds" 0 "$?"
 has "... and disables the service" "$(calls)" "disable"
+has "... and the boot guard" "$(calls)" "guard disable"
 
 scenario "the master switch must be readable and 0 or 1"
 new_sandbox enabled-values
@@ -1556,6 +1559,7 @@ export STUB_FAIL_INITD=firewall
 use rickroll-upload-3.mp4
 unset STUB_FAIL_INITD
 eq "applying fails" 1 "$RC"
+has "... the previous video is still the one served" "$(sed -n 1p "$ROOT/tmp/rickroll/media.path")" "rickroll-upload-2.mp4"
 exists "... nothing is deleted" "$U/rickroll.mp4"
 exists "... nothing is deleted (previous)" "$U/rickroll-upload-2.mp4"
 run_apply apply
@@ -1573,8 +1577,297 @@ eq "a bad replacement is refused" 1 "$RC"
 eq "... the old video is still the one served" "$served" "$(sed -n 1p "$ROOT/tmp/rickroll/media.path")"
 exists "... and still there" "$U/rickroll-upload-3.mp4"
 
+# ---------------------------------------------- isolation: activation fails closed
+
+never_exposed() { absent "$1: no decoy SSID was ever on air without isolation" "$ROOT/run/exposed"; }
+on_air_count() { grep -c "	rickroll_ap" "$ROOT/run/netifd-wireless" 2> /dev/null || true; }
+lose_firewall() { rm -f "$ROOT/run/fw4"; } # the loaded ruleset no longer has our zone
+
+scenario "first activation: the SSIDs come last, after the firewall is seen to isolate them"
+new_sandbox order
+enable
+run_apply apply
+eq "applied" 0 "$RC"
+eq "... the zone is tied to the bridge itself" br-rickroll "$(uci -q get firewall.rickroll_zone.device)"
+eq "... on air" 3 "$(on_air_count)"
+never_exposed "activation"
+fw_line="$(line_of 'initd firewall reload')"
+wifi_line="$(line_of 'wifi reload')"
+if [ -n "$fw_line" ] && [ -n "$wifi_line" ] && [ "$fw_line" -lt "$wifi_line" ]; then pass; else
+	fail "the radio is reloaded only after the firewall" "$(calls)"
+fi
+absent "... nothing blocked" "$ROOT/run/block"
+: > "$ROOT/calls.log"
+ucfg rickroll.main.rotate_interval=30 > /dev/null
+run_apply apply
+eq "a later change applies" 0 "$RC"
+eq "... with a single radio reload, as isolation already holds" 1 "$(grep -c '^wifi reload' "$ROOT/calls.log")"
+never_exposed "later change"
+
+for how in "STUB_FAIL_INITD=firewall" "STUB_FW_NOLOAD=1"; do
+	scenario "first activation with a firewall that does not load ($how): no SSIDs"
+	new_sandbox "closed-${how%%=*}"
+	enable
+	export "${how?}"
+	run_apply apply
+	unset "${how%%=*}"
+	eq "exit 1" 1 "$RC"
+	eq "... no decoy interface configured" 0 "$(managed_ifaces)"
+	eq "... none on air" 0 "$(on_air_count)"
+	never_exposed "failed activation"
+	absent "... not recorded" "$ROOT/etc/rickroll/applied.sig"
+	has "... logged" "$(syslog)" "failed"
+	runstatus
+	eq "... status: nothing broadcasting" 0 "$(js "len(d['ssids'])")"
+	eq "... status: not isolated" False "$(js "d['isolated']")"
+	run_apply apply
+	eq "the retry succeeds" 0 "$RC"
+	eq "... on air" 3 "$(on_air_count)"
+	never_exposed "retry"
+done
+
+scenario "a firewall configuration that does not load is refused before anything changes"
+new_sandbox closed-check
+enable
+export STUB_FW_CHECK_FAIL=1
+run_apply apply
+unset STUB_FW_CHECK_FAIL
+refuse "fw4 check fails"
+
+scenario "a forwarding out of the decoy zone keeps the SSIDs off air"
+new_sandbox closed-forwarding
+uci set firewall.leftover=forwarding
+uci set firewall.leftover.src=rickroll
+uci set firewall.leftover.dest=lan
+uci commit firewall
+enable
+run_apply apply
+eq "exit 1" 1 "$RC"
+eq "... no decoy interface configured" 0 "$(managed_ifaces)"
+never_exposed "forwarding"
+has "... says where to look" "$(syslog)" "forwarded from the zone"
+uci delete firewall.leftover
+uci commit firewall
+run_apply apply
+eq "without it: applied" 0 "$RC"
+eq "... on air" 3 "$(on_air_count)"
+
+scenario "another zone claiming the decoy bridge or network is not isolation"
+for opt in network=rickroll device=br-rickroll; do
+	new_sandbox "shared-${opt%%=*}"
+	enable
+	run_apply apply
+	uci add_list "firewall.@zone[0].$opt"
+	uci commit firewall
+	"$ROOT/etc/init.d/firewall" reload
+	run_rotate
+	eq "$opt: rotate refuses" 1 "$RC"
+	exists "$opt: ... blocking the decoy traffic" "$ROOT/run/block"
+	run_apply apply
+	eq "$opt: apply fails" 1 "$RC"
+	eq "$opt: ... SSIDs off air" 0 "$(on_air_count)"
+	uci del_list "firewall.@zone[0].$opt"
+	uci commit firewall
+	run_apply apply
+	eq "$opt: undone: applied again" 0 "$RC"
+	absent "$opt: ... block lifted" "$ROOT/run/block"
+done
+
+scenario "isolation lost while broadcasting: traffic blocked, SSIDs taken down, then restored"
+new_sandbox lost
+enable
+run_apply apply
+lose_firewall
+: > "$ROOT/calls.log"
+run_rotate
+eq "rotate refuses" 1 "$RC"
+has "... and says why" "$(cat "$ROOT/out.txt")" "not isolating"
+exists "... blocking the decoy traffic" "$ROOT/run/block"
+hasnt "... without reloading the radio" "$(calls)" "wifi"
+runstatus
+eq "... status: still broadcasting" 3 "$(js "len(d['ssids'])")"
+eq "... status: not isolated" False "$(js "d['isolated']")"
+eq "... status: blocked" True "$(js "d['blocked']")"
+export STUB_FW_NOLOAD=1
+run_apply apply # nothing changed in the settings
+unset STUB_FW_NOLOAD
+eq "apply with a firewall that stays broken: exit 1" 1 "$RC"
+eq "... takes the SSIDs down" 0 "$(on_air_count)"
+absent "... not recorded as applied" "$ROOT/etc/rickroll/applied.sig"
+never_exposed "broken firewall"
+run_apply apply
+eq "once it loads again" 0 "$RC"
+eq "... on air again" 3 "$(on_air_count)"
+absent "... block lifted" "$ROOT/run/block"
+never_exposed "recovery"
+
+scenario "isolation lost while someone's edit is pending: blocked without touching uci"
+new_sandbox lost-pending
+enable
+run_apply apply
+lose_firewall
+uci set wireless.default_radio0.ssid=Draft
+before="$(committed_sum)"
+run_apply apply
+eq "apply refuses" 1 "$RC"
+exists "... but blocks the decoy traffic" "$ROOT/run/block"
+eq "... nothing committed" "$before" "$(committed_sum)"
+has "... and says so" "$(cat "$ROOT/tmp/rickroll/problem")" "blocked"
+export STUB_NFT_FAIL=1
+unblock="$ROOT/run/block"
+rm -f "$unblock"
+run_apply apply
+unset STUB_NFT_FAIL
+has "a block that cannot be loaded is not claimed" "$(cat "$ROOT/tmp/rickroll/problem")" "blocking their traffic failed"
+
+scenario "a change that fails while isolation holds: broadcasting stays protected, not recorded"
+new_sandbox change-fails
+enable
+run_apply apply
+ucfg rickroll.main.ssid_count=2 > /dev/null
+export STUB_FAIL_INITD=firewall
+run_apply apply
+unset STUB_FAIL_INITD
+eq "exit 1" 1 "$RC"
+absent "... not recorded" "$ROOT/etc/rickroll/applied.sig"
+absent "... nothing to block: the loaded rules still cover the bridge" "$ROOT/run/block"
+never_exposed "failed change"
+runstatus
+eq "... status: not applied" False "$(js "d['applied']")"
+eq "... status: isolated" True "$(js "d['isolated']")"
+
+scenario "boot guard: configured SSIDs without isolation are blocked before netifd starts"
+new_sandbox boot
+boot_guard() { $SH -c '. "$1"; start' guard "$ROOT/etc/init.d/rickroll-guard" > "$ROOT/out.txt" 2>&1; }
+boot_guard
+absent "nothing configured: nothing blocked" "$ROOT/run/block"
+enable
+run_apply apply
+boot_guard
+absent "isolated: nothing blocked" "$ROOT/run/block"
+lose_firewall
+rm -f "$ROOT/run/netifd-wireless" # netifd has not started yet
+export STUB_UBUS_FAIL=1
+boot_guard
+exists "firewall without the zone: blocked" "$ROOT/run/block"
+unset STUB_UBUS_FAIL
+"$STUB_DIR/netsim" netifd
+never_exposed "boot"
+
+# ---------------------------------------------- teardown order
+
+for how in STUB_WIFI_FAIL STUB_NETIFD_STUCK STUB_UBUS_FAIL; do
+	scenario "disable with the SSIDs not confirmed off air ($how): isolation stays"
+	new_sandbox "teardown-$how"
+	enable
+	run_apply apply
+	ucfg rickroll.main.enabled=0 > /dev/null
+	: > "$ROOT/calls.log"
+	export "${how?}=1"
+	run_apply apply
+	eq "exit 1" 1 "$RC"
+	eq "... the firewall zone stays" rickroll "$(uci -q get firewall.rickroll_zone.name)"
+	eq "... and the network" 1 "$(uci -q get network.rickroll.rickroll_managed)"
+	hasnt "... firewall not reloaded" "$(calls)" "initd firewall"
+	hasnt "... network not reloaded" "$(calls)" "initd network"
+	has "... says why" "$(cat "$ROOT/tmp/rickroll/problem")" "off air"
+	never_exposed "failed teardown"
+	absent "... and nothing needs blocking" "$ROOT/run/block"
+	unset "$how"
+	run_apply apply
+	eq "retry succeeds" 0 "$RC"
+	eq "... off air" 0 "$(on_air_count)"
+	unset_uci "... zone removed" firewall.rickroll_zone
+	never_exposed "retry"
+done
+
+scenario "teardown order: the radio is reloaded before the firewall"
+new_sandbox teardown-order
+enable
+run_apply apply
+: > "$ROOT/calls.log"
+run_apply remove
+eq "removed" 0 "$RC"
+fw_line="$(line_of 'initd firewall reload')"
+wifi_line="$(line_of 'wifi reload')"
+if [ -n "$fw_line" ] && [ -n "$wifi_line" ] && [ "$wifi_line" -lt "$fw_line" ]; then pass; else
+	fail "SSIDs go first" "$(calls)"
+fi
+never_exposed "teardown"
+absent "... nothing left blocked" "$ROOT/run/block"
+
+# ---------------------------------------------- requested versus actual state
+
+scenario "status: a refused disable still reports the networks on air"
+new_sandbox status-refused
+enable
+run_apply apply
+runstatus
+eq "running: enabled" True "$(js "d['enabled']")"
+eq "... netifd answered" True "$(js "d['wireless_known']")"
+eq "... isolated" True "$(js "d['isolated']")"
+uci set wireless.default_radio0.ssid=Draft
+ucfg rickroll.main.enabled=0 > /dev/null
+run_apply apply
+eq "disable refused" 1 "$RC"
+runstatus
+eq "... requested: disabled" False "$(js "d['enabled']")"
+eq "... actual: still three on air" 3 "$(js "len(d['ssids'])")"
+eq "... still installed" True "$(js "d['installed']")"
+ucfg rickroll.main.radio=radio1 > /dev/null
+runstatus
+eq "on air is reported whatever radio the settings name now" 3 "$(js "len(d['ssids'])")"
+for i in 1 2 3; do uci delete "wireless.rickroll_ap$i"; done
+uci commit wireless # the config no longer lists them, netifd has not reloaded
+runstatus
+eq "... and whether or not the config still lists them" 3 "$(js "len(d['ssids'])")"
+export STUB_UBUS_FAIL=1
+runstatus
+unset STUB_UBUS_FAIL
+eq "netifd not answering is reported as unknown, not as nothing on air" False "$(js "d['wireless_known']")"
+
+# ---------------------------------------------- the portal being served
+
+scenario "a failed change does not switch the portal or video"
+new_sandbox publish
+U="$ROOT/etc/luci-uploads"
+mkdir -p "$U"
+mkmp4 "$U/rickroll-upload-1.mp4"
+mkwebm "$U/rickroll-upload-2.webm"
+ucfg "rickroll.main.media_path=$U/rickroll-upload-1.mp4" > /dev/null
+ucfg rickroll.main.portal_title=Before > /dev/null
+enable
+run_apply apply
+served() { sed -n 1p "$ROOT/tmp/rickroll/media.path"; }
+page() { cat "$ROOT/tmp/rickroll/www/index.html"; }
+has "first video served" "$(served)" "rickroll-upload-1.mp4"
+ucfg "rickroll.main.media_path=$U/rickroll-upload-2.webm" > /dev/null
+ucfg rickroll.main.portal_title=After > /dev/null
+ucfg rickroll.main.rotate_interval=30 > /dev/null # so that the crontab changes too
+for how in STUB_FAIL_INITD=cron STUB_FAIL_INITD=firewall STUB_FAIL_INITD=uhttpd STUB_FW_CHECK_FAIL=1 "UCI_FAIL=commit dhcp"; do
+	export "${how?}"
+	run_apply apply
+	unset "${how%%=*}"
+	eq "$how: exit 1" 1 "$RC"
+	has "$how: still the old video" "$(served)" "rickroll-upload-1.mp4"
+	has "$how: still the old page" "$(page)" "Before"
+done
+run_apply apply
+eq "once it works" 0 "$RC"
+has "... the new video is served" "$(served)" "rickroll-upload-2.webm"
+has "... and the new page" "$(page)" "After"
+rm -rf "$ROOT/tmp/rickroll/www" "$ROOT/tmp/rickroll/media.path" # reboot: nothing served
+ucfg rickroll.main.portal_title=Later > /dev/null
+export STUB_FAIL_INITD=cron
+ucfg rickroll.main.rotate_interval=60 > /dev/null
+run_apply apply
+unset STUB_FAIL_INITD
+eq "a failing run after a reboot" 1 "$RC"
+has "... still provides a page, there being none to keep" "$(page)" "Later"
+
 scenario "shell syntax of every script"
 for f in "$REPO"/rickroll/files/usr/libexec/rickroll/* "$REPO/rickroll/files/etc/init.d/rickroll" \
+	"$REPO/rickroll/files/etc/init.d/rickroll-guard" \
 	"$REPO/rickroll/files/etc/hotplug.d/dhcp/95-rickroll"; do
 	if $SH -n "$f" 2> "$WORK/syntax.err"; then pass; else fail "syntax: $f" "$(cat "$WORK/syntax.err")"; fi
 done
