@@ -31,6 +31,8 @@ fi
 [ -n "$PYTHON" ] || { echo "No working Python found (set PYTHON=path/to/python)" >&2; exit 2; }
 export PYTHON
 
+export RICKROLL_VERIFY_TRIES=2 RICKROLL_VERIFY_SLEEP=0
+
 PASS=0
 FAIL=0
 CURRENT=""
@@ -132,6 +134,8 @@ cronfile() { cat "$ROOT/etc/crontabs/root"; }
 mkmp4() { printf '\000\000\000\030ftypisom\000\000\002\000isomiso2mp41' > "$1"; head -c "${2:-2000}" /dev/zero >> "$1"; }
 mkwebm() { printf '\032\105\337\243\237B\206\201\001B\367\201\001' > "$1"; head -c "${2:-2000}" /dev/zero >> "$1"; }
 pending() { uci changes | tr '\n' ' '; }
+committed_sum() { cat "$ROOT"/etc/config/{network,wireless,dhcp,firewall,uhttpd} | cksum; }
+runstatus() { $SH "$(libexec status)" > "$ROOT/status.json" 2> "$ROOT/status.err"; }
 js() { "$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$ROOT/status.json" "$1"; }
 refuse() { # desc ; expects the last run_apply to have refused without changing anything
 	eq "$1: exit code" 1 "$RC"
@@ -142,11 +146,11 @@ refuse() { # desc ; expects the last run_apply to have refused without changing 
 	absent "$1: no signature" "$ROOT/etc/rickroll/applied.sig"
 }
 
-# What is on air for interface N: the RAM state written by a volatile rotation if
-# there is one, else the committed config. Empty when the interface is switched off.
+# What is on air for interface N: what the netifd stand-in last loaded, or the
+# committed config if nothing was ever loaded. Empty when switched off.
 ssid() {
-	if [ -f "$ROOT/tmp/rickroll/running" ]; then
-		awk -F'\t' -v i="$1" '$1 == i && $2 == "on" { print $3 }' "$ROOT/tmp/rickroll/running"
+	if [ -f "$ROOT/run/netifd-wireless" ]; then
+		awk -F'\t' -v s="rickroll_ap$1" '$2 == s { print $3 }' "$ROOT/run/netifd-wireless"
 	elif [ "$(uci -q get "wireless.rickroll_ap$1.disabled")" != 1 ]; then
 		uci -q get "wireless.rickroll_ap$1.ssid"
 	fi
@@ -207,7 +211,7 @@ eq "zone forward" REJECT "$(uci -q get firewall.rickroll_zone.forward)"
 eq "zone network" rickroll "$(uci -q get firewall.rickroll_zone.network)"
 eq "dhcp rule port" 67 "$(uci -q get firewall.rickroll_dhcp.dest_port)"
 eq "dns rule protos" "tcp udp" "$(uci -q get firewall.rickroll_dns.proto)"
-eq "portal rule port" 2080 "$(uci -q get firewall.rickroll_portal.dest_port)"
+unset_uci "no rule opens the portal port" firewall.rickroll_portal
 eq "dhcp pool start" 100 "$(uci -q get dhcp.rickroll.start)"
 eq "dhcp option 114 points at the router" "114,http://192.168.253.1/" "$(uci -q get dhcp.rickroll.dhcp_option_force)"
 unset_uci "no fake dnsmasq address entries: real DNS is kept" 'dhcp.@dnsmasq[0].address'
@@ -350,14 +354,17 @@ eq "still no flash write" "$sum0" "$(cksum < "$WL")"
 uci set wireless.default_radio0.ssid=MyUnsavedEdit
 printf 'Mike\nNovember\nOscar\n' > "$ROOT/etc/rickroll/names.txt"
 run_rotate
-eq "rotation on air with an unrelated unsaved edit pending" Mike "$(ssid 1)"
-eq "the user's unsaved edit is untouched" MyUnsavedEdit "$(uci -q get wireless.default_radio0.ssid)"
-eq "...and is still pending" "wireless.changed " "$(pending)"
+eq "an unsaved wireless edit: rotate refuses" 1 "$RC"
+eq "... the names on air stay" Juliet "$(ssid 1)"
+eq "... still no flash write" "$sum0" "$(cksum < "$WL")"
+eq "... the user's unsaved edit is untouched" MyUnsavedEdit "$(uci -q get wireless.default_radio0.ssid)"
+has "... and is still the only thing pending" "$(pending)" "wireless.default_radio0.ssid='MyUnsavedEdit'"
+eq "... exactly one pending change" 1 "$(uci changes | wc -l | tr -d ' ')"
+has "... and it says why" "$(syslog)" "uncommitted changes that rickroll did not make"
 uci revert wireless
 ucfg rickroll.main.ssid_count=2 > /dev/null
 run_apply apply
 eq "a re-apply commits the names it chose (one legitimate write)" 2 "$(managed_ifaces)"
-absent "apply drops the RAM state" "$ROOT/tmp/rickroll/running"
 
 new_sandbox flash-fallback
 enable
@@ -365,14 +372,13 @@ printf 'Alpha\nBravo\nCharlie\n' > "$ROOT/etc/rickroll/names.txt"
 ucfg rickroll.main.ssid_order=listed > /dev/null
 run_apply apply
 printf 'Golf\nHotel\nIndia\n' > "$ROOT/etc/rickroll/names.txt"
-export STUB_NETIFD_BLIND=1 RICKROLL_VERIFY_TRIES=1 RICKROLL_VERIFY_SLEEP=0
+export STUB_NETIFD_BLIND=1
 run_rotate
-unset STUB_NETIFD_BLIND RICKROLL_VERIFY_TRIES RICKROLL_VERIFY_SLEEP
+unset STUB_NETIFD_BLIND
 eq "rotate exit code" 0 "$RC"
 has "falls back and says so" "$(syslog)" "netifd did not pick up the new names"
 eq "fallback committed the names" Golf "$(uci -q get wireless.rickroll_ap1.ssid)"
 eq "nothing left staged" "" "$(pending)"
-absent "no stale RAM state" "$ROOT/tmp/rickroll/running"
 eq "names visible" Golf "$(ssid 1)"
 
 new_sandbox flash-persist
@@ -384,7 +390,6 @@ run_apply apply
 printf 'Golf\nHotel\nIndia\n' > "$ROOT/etc/rickroll/names.txt"
 run_rotate
 eq "rotate_persist 1 commits as before" Golf "$(uci -q get wireless.rickroll_ap1.ssid)"
-absent "no RAM state in persist mode" "$ROOT/tmp/rickroll/running"
 
 scenario "client isolation covers different SSIDs on the same bridge"
 new_sandbox isolation
@@ -484,7 +489,7 @@ ucfg rickroll.main.portal_port=8080 > /dev/null
 run_apply apply
 eq "custom port: uhttpd listen" "192.168.77.1:8080" "$(uci -q get uhttpd.rickroll.listen_http)"
 eq "custom port: redirect target" 8080 "$(uci -q get firewall.rickroll_http.dest_port)"
-eq "custom port: portal rule" 8080 "$(uci -q get firewall.rickroll_portal.dest_port)"
+unset_uci "custom port: still no rule opening it" firewall.rickroll_portal
 ucfg rickroll.main.portal_text='Tom & "Jerry" <b>' > /dev/null
 run_apply apply
 has "portal text escaped" "$(cat "$ROOT/tmp/rickroll/www/index.html")" 'Tom &amp; &quot;Jerry&quot; &lt;b&gt;'
@@ -709,7 +714,8 @@ $SH "$R" "$ROOT/out1" "$T" 'A & B <x> "q" | \ z' 'text' 'btn' "$ROOT/media/v.mp4
 eq "exit code" 0 "$?"
 has "title escaped" "$(cat "$ROOT/out1/index.html")" '<title>A &amp; B &lt;x&gt; &quot;q&quot; | \ z</title>'
 eq "media path file written next to the web root" "$ROOT/media/v.mp4" "$(sed -n 1p "$ROOT/media.path")"
-has "page refers to the video by relative url" "$(cat "$ROOT/out1/index.html")" 'src="video"'
+has "page asks for the video by relative url, on click" "$(cat "$ROOT/out1/index.html")" "video.src = 'video';"
+hasnt "... and not before" "$(cat "$ROOT/out1/index.html")" 'src="video"'
 hasnt "page has no hardcoded address" "$(cat "$ROOT/out1/index.html")" "192.168"
 $SH "$R" "$ROOT/out2" "$T" t t t /nonexistent.mp4 2> /dev/null
 eq "missing media -> exit 2" 2 "$?"
@@ -1055,11 +1061,20 @@ new_sandbox lock
 enable
 run_apply apply
 eq "baseline apply" 0 "$RC"
-absent "lock released after a normal run" "$ROOT/tmp/rickroll.lock"
-LOCK="$ROOT/tmp/rickroll.lock"
-sleep 30 &
-HOLDER=$!
-mkdir "$LOCK" && echo "$HOLDER" > "$LOCK/pid"
+LOCK="$ROOT/tmp/rickroll.flock"
+# hold the lock the way the scripts do; $! is the holder itself
+hold_lock() { # seconds
+	(
+		exec 9>> "$LOCK"
+		flock 9
+		: > "$ROOT/held"
+		exec sleep "$1"
+	) &
+	HOLDER=$!
+	while [ ! -e "$ROOT/held" ]; do sleep 0.1; done
+	rm -f "$ROOT/held"
+}
+hold_lock 30
 export RICKROLL_LOCK_WAIT=1
 calls_before="$(ncalls)"
 for what in "apply force" "apply remove" "rotate"; do
@@ -1068,22 +1083,17 @@ for what in "apply force" "apply remove" "rotate"; do
 	eq "$what while another operation runs: gives up" 1 "$RC"
 	has "$what: says so" "$(syslog)" "another rickroll operation is still running"
 	eq "$what: touched nothing" "$calls_before" "$(ncalls)"
-	exists "$what: the other holder's lock is untouched" "$LOCK/pid"
 done
 eq "still configured" 1 "$(uci -q get network.rickroll.rickroll_managed)"
-kill "$HOLDER" 2> /dev/null
-wait "$HOLDER" 2> /dev/null
 
-: > "$ROOT/syslog"
+# a killed holder leaves nothing to clean up: the kernel drops its lock
+kill -9 "$HOLDER" 2> /dev/null
+wait "$HOLDER" 2> /dev/null
 run_apply apply
-eq "a lock left by a dead process is taken over" 0 "$RC"
-has "... and that is logged" "$(syslog)" "stale lock"
-absent "lock released afterwards" "$LOCK"
+eq "the lock of a killed process is free" 0 "$RC"
 
 # A holder that finishes while we wait: we get the lock after it, and run.
-sleep 3 &
-HOLDER=$!
-mkdir "$LOCK" && echo "$HOLDER" > "$LOCK/pid"
+hold_lock 3
 export RICKROLL_LOCK_WAIT=30
 t0="$(date +%s)"
 run_rotate
@@ -1091,15 +1101,36 @@ t1="$(date +%s)"
 eq "waits for the running operation, then runs" 0 "$RC"
 [ $((t1 - t0)) -ge 2 ] && pass || fail "it really waited (took $((t1 - t0))s)"
 wait "$HOLDER" 2> /dev/null
-absent "lock released afterwards" "$LOCK"
 unset RICKROLL_LOCK_WAIT
 
-: > "$ROOT/syslog"
 ucfg rickroll.main.ipaddr=192.168.1.9 > /dev/null
 run_apply apply
 eq "a refused apply" 1 "$RC"
-absent "releases the lock on the error path too" "$LOCK"
+flock -n "$LOCK" true && pass || fail "the lock is released on the error path too"
 ucfg rickroll.main.ipaddr=192.168.253.1 > /dev/null
+
+# Many contenders at once, one of them killed while holding it: never two inside.
+cat > "$ROOT/contender.sh" << EOF
+. "$ROOT/usr/libexec/rickroll/lock.sh"
+take_lock || exit 1
+echo "in \$1" >> "$ROOT/trace"
+sleep 1 9>&-
+echo "out \$1" >> "$ROOT/trace"
+EOF
+: > "$ROOT/trace"
+hold_lock 30
+pids=""
+for i in 1 2 3 4; do
+	$SH "$ROOT/contender.sh" "$i" &
+	pids="$pids $!"
+done
+kill -9 "$HOLDER" 2> /dev/null
+wait "$HOLDER" 2> /dev/null
+failed=0
+for p in $pids; do wait "$p" || failed=$((failed + 1)); done
+eq "every contender got its turn" 0 "$failed"
+eq "four turns" 8 "$(wc -l < "$ROOT/trace" | tr -d ' ')"
+eq "never two at once" 0 "$(awk '$1 == "in" { if (inside) bad++; inside = $2 } $1 == "out" { if (inside != $2) bad++; inside = "" } END { print bad + 0 }' "$ROOT/trace")"
 
 scenario "locking: simultaneous rotate and apply both finish cleanly"
 new_sandbox lock-race
@@ -1117,7 +1148,6 @@ wait "$p2"; r2=$?
 wait "$p3"; r3=$?
 unset RICKROLL_LOCK_WAIT
 eq "all three exit 0" "0 0 0" "$r1 $r2 $r3"
-absent "lock released" "$ROOT/tmp/rickroll.lock"
 eq "three decoy networks" 3 "$(managed_ifaces)"
 eq "three names on air" 3 "$(ssid_list | grep -c .)"
 eq "nothing left pending" "" "$(pending)"
@@ -1128,19 +1158,420 @@ mkmp4 "$ROOT/media/video.mp4"
 ucfg rickroll.main.media_path="$ROOT/media/video.mp4" > /dev/null
 enable
 run_apply apply
-mkdir -p "$ROOT/tmp/rickroll"
-printf '1\ton\tSome Name\n' > "$ROOT/tmp/rickroll/running"
 ACTION=add IPADDR=192.168.253.150 HOSTNAME=handset $SH "$ROOT/etc/hotplug.d/dhcp/95-rickroll"
 exists "state exists while enabled" "$ROOT/tmp/rickroll/visits"
-exists "... including the names on air" "$ROOT/tmp/rickroll/running"
 run_apply remove
 eq "remove: exit code" 0 "$RC"
 absent "no /tmp/rickroll left" "$ROOT/tmp/rickroll"
-absent "no lock left" "$ROOT/tmp/rickroll.lock"
+flock -n "$ROOT/tmp/rickroll.flock" true && pass || fail "no lock held"
 absent "no signature left" "$ROOT/etc/rickroll/applied.sig"
-eq "nothing rickroll-ish in /tmp" 0 "$(ls "$ROOT/tmp" | grep -c rickroll)"
+eq "only the empty lock file in /tmp" "rickroll.flock" "$(ls "$ROOT/tmp" | grep rickroll)"
 run_apply remove
 eq "removing twice is fine" 0 "$RC"
+
+scenario "other people's pending uci changes: never committed, reverted or activated"
+new_sandbox foreign-disabled
+for c in network.lan.mtu=1400 wireless.default_radio0.ssid=Draft dhcp.lan.limit=10 \
+	firewall.@zone[0].input=DROP uhttpd.main.home=/draft; do uci set "$c"; done
+before="$(committed_sum)"
+pend="$(pending)"
+run_apply apply
+eq "disabled install: exit 0" 0 "$RC"
+eq "disabled install: nothing committed" "$before" "$(committed_sum)"
+eq "disabled install: pending changes untouched" "$pend" "$(pending)"
+eq "disabled install: no service calls" 0 "$(ncalls)"
+eq "disabled install: crontab untouched" "$(cat "$HERE/fixtures/crontab-root")" "$(cronfile)"
+run_apply remove
+eq "remove with nothing installed: exit 0" 0 "$RC"
+eq "... nothing committed" "$before" "$(committed_sum)"
+eq "... pending changes untouched" "$pend" "$(pending)"
+
+for c in network.lan.mtu=1400 wireless.default_radio0.ssid=Draft dhcp.lan.limit=10 \
+	firewall.@zone[0].input=DROP uhttpd.main.home=/draft; do
+	new_sandbox "foreign-${c%%.*}"
+	enable
+	uci set "$c"
+	before="$(committed_sum)"
+	pend="$(pending)"
+	run_apply apply
+	eq "enable with a pending ${c%%.*} edit: refused" 1 "$RC"
+	has "... says which file" "$(syslog)" "/etc/config/${c%%.*} has uncommitted changes"
+	eq "... nothing committed" "$before" "$(committed_sum)"
+	eq "... the edit is still pending, alone" "$pend" "$(pending)"
+	eq "... no service calls" 0 "$(ncalls)"
+	absent "... not recorded as applied" "$ROOT/etc/rickroll/applied.sig"
+done
+uci revert uhttpd
+run_apply apply
+eq "once it is gone, the next run succeeds" 0 "$RC"
+
+# the same when disabling / uninstalling
+uci set firewall.@zone[0].input=DROP
+ucfg rickroll.main.enabled=0 > /dev/null
+before="$(committed_sum)"
+: > "$ROOT/calls.log"
+for mode in apply remove; do
+	run_apply "$mode"
+	eq "$mode (disabled) with a pending edit: refused" 1 "$RC"
+done
+eq "... still configured" 1 "$(uci -q get network.rickroll.rickroll_managed)"
+eq "... nothing committed" "$before" "$(committed_sum)"
+eq "... no service calls" 0 "$(ncalls)"
+has "... the edit survives" "$(pending)" "DROP"
+uci revert firewall
+run_apply apply
+eq "teardown works afterwards" 0 "$RC"
+unset_uci "... and removes the network" network.rickroll
+
+new_sandbox foreign-address
+ucfg rickroll.main.portal_hostname=free.wifi > /dev/null
+enable
+uci add_list 'dhcp.@dnsmasq[0].address=/other.lan/10.0.0.9'
+before="$(committed_sum)"
+run_apply apply
+eq "someone else's pending dnsmasq address: refused" 1 "$RC"
+eq "... nothing committed" "$before" "$(committed_sum)"
+
+# leftovers of our own interrupted run are not somebody else's
+new_sandbox own-leftover
+enable
+run_apply apply
+uci set wireless.rickroll_ap1.ssid=Half-Done
+ucfg rickroll.main.ssid_count=2 > /dev/null
+run_apply apply
+eq "pending edits in our own sections do not block" 0 "$RC"
+eq "... and nothing stays pending" "" "$(pending)"
+
+# persistent rotation must not sweep a foreign edit into flash either
+new_sandbox foreign-persist
+enable
+ucfg rickroll.main.rotate_persist=1 > /dev/null
+ucfg rickroll.main.ssid_order=listed > /dev/null
+printf 'Alpha\nBravo\nCharlie\n' > "$ROOT/etc/rickroll/names.txt"
+run_apply apply
+printf 'Golf\nHotel\nIndia\n' > "$ROOT/etc/rickroll/names.txt"
+uci set wireless.default_radio0.ssid=Draft
+before="$(committed_sum)"
+: > "$ROOT/calls.log"
+run_rotate
+eq "persistent rotate with a foreign edit: refused" 1 "$RC"
+eq "... nothing committed" "$before" "$(committed_sum)"
+eq "... no radio reload" 0 "$(ncalls)"
+eq "... the edit is still pending" Draft "$(uci -q get wireless.default_radio0.ssid)"
+
+scenario "failures are reported, not recorded as applied, and retried"
+new_sandbox fail-commit
+enable
+export UCI_FAIL="commit firewall"
+run_apply apply
+unset UCI_FAIL
+eq "a failed commit: exit 1" 1 "$RC"
+absent "... not recorded" "$ROOT/etc/rickroll/applied.sig"
+has "... logged" "$(syslog)" "config/firewall"
+eq "... nothing of ours left staged" "" "$(pending)"
+hasnt "... wireless not reloaded on a half-saved setup" "$(calls)" "wifi"
+runstatus
+eq "... status: not applied" False "$(js "d['applied']")"
+has "... status says why" "$(js "d['problem']")" "failed to save"
+run_apply apply
+eq "the next run succeeds" 0 "$RC"
+exists "... and records it" "$ROOT/etc/rickroll/applied.sig"
+has "... reloading the network" "$(calls)" "initd network reload"
+has "... and the radio" "$(calls)" "wifi reload"
+runstatus
+eq "... problem cleared" "" "$(js "d['problem']")"
+
+new_sandbox fail-set
+enable
+before="$(committed_sum)"
+export UCI_FAIL="set dhcp.rickroll.limit"
+run_apply apply
+unset UCI_FAIL
+eq "a failed uci set: exit 1" 1 "$RC"
+eq "... nothing committed" "$before" "$(committed_sum)"
+eq "... nothing left staged" "" "$(pending)"
+eq "... no service calls" 0 "$(ncalls)"
+absent "... not recorded" "$ROOT/etc/rickroll/applied.sig"
+
+for svc in network firewall dnsmasq uhttpd cron; do
+	new_sandbox "fail-reload-$svc"
+	enable
+	export STUB_FAIL_INITD="$svc"
+	run_apply apply
+	unset STUB_FAIL_INITD
+	eq "failing $svc reload: exit 1" 1 "$RC"
+	absent "... not recorded ($svc)" "$ROOT/etc/rickroll/applied.sig"
+	has "... logged ($svc)" "$(syslog)" "failed to reload"
+	: > "$ROOT/calls.log"
+	run_apply apply
+	eq "... retry succeeds ($svc)" 0 "$RC"
+	has "... and reloads $svc again" "$(calls)" "initd $svc"
+	exists "... now recorded ($svc)" "$ROOT/etc/rickroll/applied.sig"
+done
+
+new_sandbox fail-wifi
+enable
+export STUB_WIFI_FAIL=1
+run_apply apply
+unset STUB_WIFI_FAIL
+eq "failing wifi reload: exit 1" 1 "$RC"
+absent "... not recorded" "$ROOT/etc/rickroll/applied.sig"
+: > "$ROOT/calls.log"
+run_apply apply
+eq "... retry succeeds" 0 "$RC"
+has "... and reloads the radio" "$(calls)" "wifi reload"
+
+new_sandbox fail-remove
+enable
+run_apply apply
+export UCI_FAIL="commit network"
+run_apply remove
+unset UCI_FAIL
+eq "teardown with a failed commit: exit 1" 1 "$RC"
+eq "... the network section is still there" 1 "$(uci -q get network.rickroll.rickroll_managed)"
+export STUB_FAIL_INITD=firewall
+run_apply remove
+unset STUB_FAIL_INITD
+eq "teardown with a failed reload: exit 1" 1 "$RC"
+exists "... remembers what is left to do" "$ROOT/tmp/rickroll/reload_pending"
+uci set firewall.@zone[0].input=DROP
+: > "$ROOT/calls.log"
+run_apply remove
+eq "retry with someone's pending edit: refused" 1 "$RC"
+eq "... so no reload activates it" 0 "$(ncalls)"
+uci revert firewall
+: > "$ROOT/calls.log"
+run_apply remove
+eq "retry succeeds" 0 "$RC"
+has "... reloading the firewall" "$(calls)" "initd firewall reload"
+unset_uci "... all gone" network.rickroll
+unset_uci "... firewall zone too" firewall.rickroll_zone
+absent "... state removed" "$ROOT/tmp/rickroll"
+
+scenario "package removal reports a failed teardown"
+new_sandbox prerm
+sed -n '/^define Package\/rickroll\/prerm$/,/^endef$/p' "$REPO/rickroll/Makefile" | sed '1d;$d;s/\$\$/$/g' > "$ROOT/prerm"
+printf '#!/bin/sh\necho "disable" >> "%s/calls.log"\n' "$ROOT" > "$ROOT/etc/init.d/rickroll"
+sed -i -E "s#(^|[^A-Za-z0-9_./-])/(etc|usr)/#\\1$ROOT/\\2/#g" "$ROOT/prerm"
+chmod +x "$ROOT/etc/init.d/rickroll"
+enable
+run_apply apply
+uci set firewall.@zone[0].input=DROP
+: > "$ROOT/calls.log"
+$SH "$ROOT/prerm" > "$ROOT/out.txt" 2>&1
+eq "teardown refused: prerm fails" 1 "$?"
+has "... and says so" "$(cat "$ROOT/out.txt")" "TEARDOWN FAILED"
+exists "... keeping a copy of the teardown" "$ROOT/etc/rickroll/teardown/apply"
+uci revert firewall
+# apk has deleted the package files by now; the copy must do the job alone
+mv "$ROOT/usr/libexec/rickroll" "$ROOT/gone"
+$SH "$ROOT/etc/rickroll/teardown/apply" remove > "$ROOT/out.txt" 2>&1
+eq "the kept copy finishes the teardown" 0 "$?"
+unset_uci "... removing the network" network.rickroll
+absent "... and itself" "$ROOT/etc/rickroll/teardown"
+mv "$ROOT/gone" "$ROOT/usr/libexec/rickroll"
+enable
+run_apply apply
+$SH "$ROOT/prerm" > "$ROOT/out.txt" 2>&1
+eq "teardown worked: prerm succeeds" 0 "$?"
+has "... and disables the service" "$(calls)" "disable"
+
+scenario "the master switch must be readable and 0 or 1"
+new_sandbox enabled-values
+enable
+run_apply apply
+before="$(committed_sum)"
+for v in yes 2 true on; do
+	ucfg "rickroll.main.enabled=$v" > /dev/null
+	: > "$ROOT/calls.log"
+	run_apply apply
+	eq "enabled=$v: refused" 1 "$RC"
+	eq "enabled=$v: nothing torn down" "$before" "$(committed_sum)"
+	eq "enabled=$v: no service calls" 0 "$(ncalls)"
+done
+printf 'config rickroll\n\toption enabled "1\n' > "$ROOT/etc/config/rickroll"
+run_apply apply
+eq "unparsable config: refused" 1 "$RC"
+eq "... nothing torn down" "$before" "$(committed_sum)"
+: > "$ROOT/etc/config/rickroll"
+run_apply apply
+eq "no main section: refused" 1 "$RC"
+eq "... nothing torn down" "$before" "$(committed_sum)"
+exists "... still recorded as applied" "$ROOT/etc/rickroll/applied.sig"
+
+scenario "firewall sections are ours only if exactly as written, next to marked ones"
+new_sandbox fw-prefix
+uci set firewall.rickroll_dns=rule && uci set firewall.rickroll_dns.name=Rickroll-Mine && uci set firewall.rickroll_dns.src=lan && uci commit firewall
+enable
+run_apply apply
+refuse "a rule merely named Rickroll-something"
+new_sandbox fw-unmarked
+uci set firewall.rickroll_dns=rule && uci set firewall.rickroll_dns.name=Rickroll-DNS && uci set firewall.rickroll_dns.src=rickroll && uci commit firewall
+enable
+run_apply apply
+refuse "even the exact name, with nothing of ours around"
+new_sandbox fw-changed
+enable
+run_apply apply
+ucfg firewall.rickroll_dns.src=lan > /dev/null
+ucfg rickroll.main.enabled=0 > /dev/null
+run_apply apply
+eq "teardown still works" 0 "$RC"
+eq "... and leaves a rule that is no longer ours" lan "$(uci -q get firewall.rickroll_dns.src)"
+unset_uci "... while removing ours" firewall.rickroll_http
+
+# upgrading from a version that opened the portal port
+new_sandbox fw-upgrade
+enable
+run_apply apply
+for kv in rickroll_portal=rule rickroll_portal.name=Rickroll-Portal rickroll_portal.src=rickroll \
+	rickroll_portal.proto=tcp rickroll_portal.dest_port=2080 rickroll_portal.target=ACCEPT; do
+	uci set "firewall.$kv"
+done
+uci commit firewall
+rm -f "$ROOT/etc/rickroll/applied.sig"
+run_apply apply
+eq "upgrade: exit 0" 0 "$RC"
+unset_uci "... the old accept rule is removed" firewall.rickroll_portal
+
+scenario "portal port: nothing else on the router may be behind it"
+listening() { printf 'tcp        0      0 %-23s %-23s LISTEN\n' "$1" "0.0.0.0:*" > "$ROOT/netstat.out"; }
+n=0
+for l in 0.0.0.0:2080 :::2080 192.168.253.1:2080; do
+	n=$((n + 1))
+	new_sandbox "port-busy$n"
+	listening "$l"
+	enable
+	run_apply apply
+	refuse "a service listening on $l"
+	has "... says so" "$(syslog)" "portal_port 2080 is used by another service"
+done
+for l in 192.168.1.1:2080 127.0.0.1:2080 0.0.0.0:12080; do
+	n=$((n + 1))
+	new_sandbox "port-free$n"
+	listening "$l"
+	enable
+	run_apply apply
+	eq "a listener on $l does not matter" 0 "$RC"
+done
+listening 192.168.253.1:2080
+run_apply force
+eq "our own web server on the port is fine" 0 "$RC"
+# still running although its config entry is gone (a reload that failed)
+new_sandbox port-orphan
+printf 'tcp        0      0 192.168.253.1:2080      0.0.0.0:*               LISTEN      4242/uhttpd\n' > "$ROOT/netstat.out"
+mkdir -p "$ROOT/proc/4242"
+printf '/usr/sbin/uhttpd\0-f\0-h\0%s\0' "$ROOT/tmp/rickroll/www" > "$ROOT/proc/4242/cmdline"
+enable
+run_apply apply
+eq "our own left-over web server does not block" 0 "$RC"
+new_sandbox port-other-uhttpd
+printf 'tcp        0      0 192.168.253.1:2080      0.0.0.0:*               LISTEN      4242/uhttpd\n' > "$ROOT/netstat.out"
+mkdir -p "$ROOT/proc/4242"
+printf '/usr/sbin/uhttpd\0-f\0-h\0/www\0' > "$ROOT/proc/4242/cmdline"
+enable
+run_apply apply
+refuse "somebody else's web server on the decoy address"
+new_sandbox port-uhttpd
+uci add_list uhttpd.main.listen_http=0.0.0.0:8080 && uci commit uhttpd
+ucfg rickroll.main.portal_port=8080 > /dev/null
+enable
+run_apply apply
+refuse "a port another web server is configured for"
+new_sandbox port-dropbear
+printf "config dropbear 'main'\n\toption Port '2222'\n" > "$ROOT/etc/config/dropbear"
+ucfg rickroll.main.portal_port=2222 > /dev/null
+enable
+run_apply apply
+refuse "the SSH port"
+
+scenario "rotation follows what netifd really has on air"
+new_sandbox netifd
+enable
+ucfg rickroll.main.ssid_order=listed > /dev/null
+printf 'Alpha\nBravo\nCharlie\n' > "$ROOT/etc/rickroll/names.txt"
+run_apply apply
+printf 'Golf\nHotel\nIndia\n' > "$ROOT/etc/rickroll/names.txt"
+run_rotate
+eq "rotated" "Golf Hotel India" "$(ssid_list | tr '\n' ' ' | sed 's/ $//')"
+wifi reload # somebody else's reload brings the committed names back
+runstatus
+eq "status reports what is really on air" Alpha "$(js "d['ssids'][0]")"
+: > "$ROOT/calls.log"
+run_rotate
+eq "the same list again is not mistaken for 'unchanged'" 1 "$(grep -c '^wifi reload' "$ROOT/calls.log")"
+eq "... all three are back" "Golf Hotel India" "$(ssid_list | tr '\n' ' ' | sed 's/ $//')"
+printf 'Golf\nHotel\nKilo\n' > "$ROOT/etc/rickroll/names.txt"
+run_rotate
+eq "changing one name keeps the other two (they differ from the committed ones)" "Golf Hotel Kilo" "$(ssid_list | tr '\n' ' ' | sed 's/ $//')"
+printf 'Lima\nMike\nNovember\n' > "$ROOT/etc/rickroll/names.txt"
+before="$(committed_sum)"
+: > "$ROOT/syslog"
+export STUB_RADIO_DOWN=1
+run_rotate
+eq "radio not up: failure" 1 "$RC"
+has "... says so" "$(cat "$ROOT/out.txt")" "is not up"
+hasnt "... no success message" "$(syslog)" "Rotated SSIDs"
+eq "... no flash write" "$before" "$(committed_sum)"
+eq "... nothing left staged" "" "$(pending)"
+runstatus
+eq "... status shows nothing on air" 0 "$(js "len(d['ssids'])")"
+unset STUB_RADIO_DOWN
+printf 'Oscar\nPapa\nQuebec\n' > "$ROOT/etc/rickroll/names.txt"
+export STUB_WIFI_FAIL=1
+run_rotate
+unset STUB_WIFI_FAIL
+eq "failing reload: failure" 1 "$RC"
+eq "... nothing left staged" "" "$(pending)"
+hasnt "... no success message" "$(syslog)" "Rotated SSIDs"
+printf 'Romeo\nSierra\nTango\n' > "$ROOT/etc/rickroll/names.txt"
+export STUB_NETIFD_BLIND=1 UCI_FAIL="commit wireless"
+run_rotate
+unset STUB_NETIFD_BLIND UCI_FAIL
+eq "fallback that cannot be saved: failure" 1 "$RC"
+eq "... nothing left staged" "" "$(pending)"
+hasnt "... no success message" "$(syslog)" "Rotated SSIDs"
+ucfg rickroll.main.enabled=0 > /dev/null
+run_rotate
+eq "rotate while disabled says so" 2 "$RC"
+eq "netifd's status (it holds the Wi-Fi keys) is never written to a file" 0 "$(ls "$ROOT/tmp/rickroll" 2> /dev/null | grep -c json)"
+
+scenario "video uploads: the old one survives until the new one is applied"
+new_sandbox prune
+U="$ROOT/etc/luci-uploads"
+mkdir -p "$U"
+video() { mkmp4 "$U/$1"; touch -d "2026-01-0$2 00:00:00" "$U/$1"; }
+use() { ucfg "rickroll.main.media_path=$U/$1" > /dev/null; run_apply apply; }
+video rickroll.mp4 1
+mkmp4 "$U/holiday.mp4"
+enable
+use rickroll.mp4
+eq "applied" 0 "$RC"
+video rickroll-upload-2.mp4 2
+use rickroll-upload-2.mp4
+exists "the previous video is kept" "$U/rickroll.mp4"
+video rickroll-upload-3.mp4 3
+video rickroll-upload-9.mp4 9 # uploaded, not saved yet
+export STUB_FAIL_INITD=firewall
+use rickroll-upload-3.mp4
+unset STUB_FAIL_INITD
+eq "applying fails" 1 "$RC"
+exists "... nothing is deleted" "$U/rickroll.mp4"
+exists "... nothing is deleted (previous)" "$U/rickroll-upload-2.mp4"
+run_apply apply
+eq "retry" 0 "$RC"
+exists "current kept" "$U/rickroll-upload-3.mp4"
+exists "previous kept" "$U/rickroll-upload-2.mp4"
+absent "the one before that is removed" "$U/rickroll.mp4"
+exists "a newer, unsaved upload is kept" "$U/rickroll-upload-9.mp4"
+exists "files that are not our uploads are never touched" "$U/holiday.mp4"
+# a rejected replacement changes nothing that is being served
+served="$(sed -n 1p "$ROOT/tmp/rickroll/media.path")"
+printf 'not a video' > "$U/rickroll-upload-4.mp4"
+use rickroll-upload-4.mp4
+eq "a bad replacement is refused" 1 "$RC"
+eq "... the old video is still the one served" "$served" "$(sed -n 1p "$ROOT/tmp/rickroll/media.path")"
+exists "... and still there" "$U/rickroll-upload-3.mp4"
 
 scenario "shell syntax of every script"
 for f in "$REPO"/rickroll/files/usr/libexec/rickroll/* "$REPO/rickroll/files/etc/init.d/rickroll" \

@@ -14,23 +14,25 @@ plays a video you supply.
 |---|---|
 | `rickroll/` | Core package: init script, UCI config, apply/rotate/render/status scripts, DHCP hook, portal template, default name list |
 | `luci-app-rickroll/` | LuCI settings page (Services -> Rickroll) |
-| `tests/` | `run.sh`: stub-based test harness. `luci-view.test.js`: LuCI page logic under Node. `real-range.sh`: video handler test against a real uhttpd |
+| `tests/` | `run.sh`: stub-based test harness. `luci-view.test.js`, `portal.test.js`: LuCI and portal page logic under Node. `real-range.sh`: video handler test against a real uhttpd. `real-firewall.sh`: what a guest can reach, with a real fw4 ruleset |
 
 ## What has been tested
 
-**Hardware and software.** Everything below was run on one router: a **Zyxel EX5700-T0
-(Telenor variant)**, `aarch64_cortex-a53`, target `mediatek/filogic`, **OpenWrt 25.12.5**, with
-the decoy on `radio0` (2.4 GHz). Both packages are architecture independent (`noarch`) and the
-logic is plain `sh`/`ucode`, so other OpenWrt 25.12 (apk-based) devices should work, but no other
-device has been tried. Not tested: 5 GHz or 6 GHz decoys, OpenWrt before 25.12 (opkg), other
-targets, other routers, other firewall setups than stock fw4.
+Two different things, kept apart here: what has run **on real hardware**, and what has only been
+tested **locally** since.
 
-**On that router:** install, enable, disable, uninstall, purge and reinstall; rotating names with
-the radio staying up; the LuCI page (status, settings, name list, video upload, Rotate now);
-client isolation inside one decoy SSID and between different decoy SSIDs (checked with pings
-and a packet capture); the firewall lockdown of the decoy zone; the decoy not affecting the LAN.
+### On real hardware: `rickroll` 0.1.0-r1 with `luci-app-rickroll` 0.1.0-r2
 
-**Client devices:**
+One router: a **Zyxel EX5700-T0 (Telenor variant)**, `aarch64_cortex-a53`, target
+`mediatek/filogic`, **OpenWrt 25.12.5**, overlay on a USB stick (extroot), decoy on `radio0`
+(2.4 GHz). No other device has been tried. Not tested: 5 GHz or 6 GHz decoys, OpenWrt before
+25.12 (opkg), other targets, other routers, other firewall setups than stock fw4.
+
+With those versions: install, enable, disable, uninstall, purge and reinstall; rotating names
+with the radio staying up; the LuCI page (status, settings, name list, video upload, Rotate
+now); client isolation inside one decoy SSID and between different decoy SSIDs (checked with
+pings and a packet capture); the firewall lockdown of the decoy zone; the decoy not affecting
+the LAN.
 
 | Client | Result |
 |---|---|
@@ -38,21 +40,51 @@ and a packet capture); the firewall lockdown of the decoy zone; the decoy not af
 | Windows 11 laptop | Joins, the tray shows "Action needed / no internet - Open browser and connect", the portal opens, the video plays. |
 | iOS, iPadOS, macOS | **Not tested** (no such devices). The video handler answers byte-range requests because Safari needs them, and that part is tested against a real uhttpd, but the real captive sheets have not been seen. |
 
-**Automated tests** (no router needed) cover the logic: see [Tests](#tests).
+### The current versions: `rickroll` 0.1.0-r3 with `luci-app-rickroll` 0.1.0-r4, local tests only
+
+**These have not been installed on the router, and no phone or laptop has joined a network they
+set up.** They change how `apply`, rotation, uploads, the portal page and the firewall rules
+work. They have been tested with:
+
+* the [stub test suite](#tests) and the Node tests;
+* the built packages in an OpenWrt 25.12.5 x86_64 container with real `uci`, `apk`, `procd`,
+  `rpcd`, `uhttpd` and BusyBox: install and upgrade, `apply`, `portal_hostname`, refusal with
+  other pending changes, reload failures, the lock, removal with a failing and a working
+  teardown, and the permissions the LuCI page uses;
+* the real `fw4` ruleset in Linux network namespaces, for what a guest can reach.
+
+Not covered by any of that: a radio (rotation against a real netifd and hostapd), and the LuCI
+page in a browser.
 
 ## Known limitations
 
 * **Rotation restarts the radio.** Every network on the same radio drops for a few seconds at each
   rotation, including any non-decoy SSID there (an IoT or guest network, say). Use a longer interval,
   or put the decoys on a radio of their own.
-* **Flash writes.** See [Flash wear](#flash-wear): the package itself writes nothing to flash
-  while idle or during RAM-only rotations, but `wifi reload` on the tested router writes about
-  1 MB each time, which adds up at short intervals.
-* **After a reboot** the names on air are the last *committed* ones until the next rotation.
+* **Storage writes.** See [Flash wear](#flash-wear): the package itself writes nothing to storage
+  while idle or during RAM-only rotations, but each `wifi reload` on the tested router wrote about
+  1 MB, which adds up at short intervals.
+* **Names fall back after other reloads.** RAM-only names exist in netifd's memory. After a reboot,
+  or any network or wireless reload from elsewhere, the last *committed* names are on air until the
+  next rotation.
+* **Guests can look up names of your LAN devices.** They use the router's own dnsmasq, which
+  answers for local names (`laptop.lan`) too. They cannot connect to those addresses.
 * **The portal needs working DNS upstream**, since phones find it through DNS. Without upstream
   DNS, guests join but see no sign-in pop-up.
 * **HTTPS to anywhere is refused**, on purpose: guests get no internet. A phone's HTTPS probes fail
   and it falls back on the plain-HTTP ones, which is what triggers the sign-in page.
+* **Uncommitted `uci` changes block it.** While `network`, `wireless`, `dhcp`, `firewall` or
+  `uhttpd` has a pending change that rickroll did not make, it will not apply *or remove*
+  anything (and with a pending `wireless` change it will not rotate). Commit or revert the change.
+  LuCI's own "unsaved changes" are kept per browser session and do not count.
+* **Not every failure is visible.** A failed `uci` write, commit or reload command is reported
+  and retried, but some OpenWrt init scripts return success even if the service then fails to
+  start.
+* **A failed teardown cannot stop `apk`.** See [Uninstalling](#uninstalling).
+* **The portal port.** `apply` refuses a `portal_port` another service uses. A service installed
+  later that listens on every address, and starts before the decoy interface is up, could take
+  the port; guests' web requests would then reach that service. The next `apply` (every boot)
+  logs a refusal.
 * **`portal_hostname` resolves on the LAN as well** (dnsmasq is shared). It is optional and empty by default.
 * **Boot log noise.** At boot, uhttpd may log `Invalid directory /tmp/rickroll/www` once, because
   the web root lives in RAM and is created a moment after uhttpd first reads its config. The
@@ -76,16 +108,31 @@ The LuCI page (Services -> Rickroll) is deliberately small:
 | Radio | `radio` | `radio0` |
 | Wi-Fi name list | `/etc/rickroll/names.txt` | see file |
 
-Everything is saved by **Save & Apply**, including the name list and an uploaded video (an upload
-replaces `/etc/luci-uploads/rickroll.mp4`; only one video is kept). **Rotate now**, a button
-under the name list, saves the list and rotates immediately. Plus a small read-only status block
-with the networks currently on air. Everything else lives only in `/etc/config/rickroll`,
-with defaults that work: name order (`ssid_order`: `random` or `listed`), client isolation
-(`isolate`), per-network client cap (`max_clients`), whether rotation also writes to flash
-(`rotate_persist`, default 0), the decoy network's address and DHCP range (`ipaddr`,
-`dhcp_start`, `dhcp_limit`, `leasetime`, `advertise_portal`, `portal_port`), an optional friendly
-portal name (`portal_hostname`, e.g. `free.wifi`; empty by default), the portal page wording
-(`portal_title`, `portal_text`, `portal_button`) and logging (`log_visitors`, `log_hostnames`).
+**Save** and **Save & Apply** check every field; if one is invalid, neither the settings nor the
+name list are saved (a chosen video may already have been uploaded; the video in use is not
+touched). Otherwise:
+
+* The **name list** is a plain file and is stored on either button. It is not part of LuCI's
+  pending changes, so LuCI's revert or rollback does not undo it.
+* A chosen **video** is uploaded on either button, under a new name in `/etc/luci-uploads`, and
+  checked by the router before its path is accepted. A failed or refused upload is deleted and
+  the video in use is not touched. The previous video is kept until the next replacement, so a
+  rolled-back change still has its file.
+* Everything else is staged by **Save** and takes effect on **Save & Apply**. If the router then
+  refuses the configuration (below), the previous setup keeps running and the status block shows
+  why under "Last problem".
+
+**Rotate now**, under the name list, changes the names immediately using what is already saved;
+it does not save your edits. It reports failure if the radio does not end up with the new names.
+
+The status block shows the networks netifd really has on air. Everything else lives only in
+`/etc/config/rickroll`, with defaults that work: name order (`ssid_order`: `random` or
+`listed`), client isolation (`isolate`), per-network client cap (`max_clients`), whether
+rotation also writes to storage (`rotate_persist`, default 0), the decoy network's address and
+DHCP range (`ipaddr`, `dhcp_start`, `dhcp_limit`, `leasetime`, `advertise_portal`,
+`portal_port`), an optional friendly portal name (`portal_hostname`, e.g. `free.wifi`; empty by
+default), the portal page wording (`portal_title`, `portal_text`, `portal_button`) and logging
+(`log_visitors`, `log_hostnames`).
 
 `portal_hostname` adds one dnsmasq `address=/name/<router ip>` entry. dnsmasq is shared with the
 LAN, so the name also resolves there; the package records the entry it added and removes only
@@ -108,26 +155,39 @@ service reload). Checked:
   the pool must not contain the router's own address.
 * `leasetime`: seconds, a number with `s`/`m`/`h`/`d`/`w`, or `infinite`; at least 2 minutes (dnsmasq's minimum).
 * `rotate_interval`: one of the values the LuCI page offers (0, 5, 10, 15, 30, 60, 120, 240, 1440).
-* `portal_port` 1024-65535, `ssid_count` 1-8, `ssid_order`, `isolate`, `rotate_persist`,
-  `advertise_portal` (0 or 1), `max_clients`, the radio name, `portal_hostname`.
+* `portal_port` 1024-65535 and not used (running, or configured in uhttpd or dropbear) by
+  another service.
+* `ssid_count` 1-8, `ssid_order`, `isolate`, `rotate_persist`, `advertise_portal` (0 or 1),
+  `max_clients`, the radio name, `portal_hostname`.
 * The video file (below).
-* Existing sections that this package did not create are never overwritten.
 
-`rotate` re-checks the few values it uses and does nothing if they are invalid.
+`enabled` itself must be `0` or `1`. A config that cannot be read, or any other value, is
+refused; it is never taken to mean "disabled" and never tears anything down. `rotate` re-checks
+the few values it uses.
+
+### What it will and will not touch
+
+* Only its own sections are changed or removed: `rickroll*` sections with a `rickroll_managed`
+  marker. Firewall sections cannot carry a marker (fw4 warns about unknown options), so they
+  count as its own only if another of its sections has one and their type, name and source are
+  exactly what the package writes.
+* It never commits, reverts or activates uncommitted `uci` changes made by someone else; it
+  refuses instead. While disabled, with nothing installed, it changes nothing at all.
+* A run is recorded as applied only if every `uci` write, commit and reload succeeded. Otherwise
+  it says so, the status shows "not running", and the next run does it again.
 
 ### Locking
 
-`apply` (including removal), the scheduled rotation and **Rotate now** share one lock
-(`/tmp/rickroll.lock`, a directory holding the owner's pid). They run one after another, never
-at the same time: a second operation waits up to 3 minutes and then gives up with a log line
-instead of racing the first over the staged config and the radio. A lock left by a crashed
-process is detected and taken over.
+`apply` (including removal), the scheduled rotation and **Rotate now** share one `flock` lock
+(`/tmp/rickroll.flock`). They run one after another, never at the same time: a second operation
+waits (up to 3 minutes; 10 seconds for Rotate now) and then gives up with a message. The kernel
+releases the lock when its holder ends, however it ends, so there is no stale lock to clean up.
 
 ## The video
 
 The package ships **no media**, and this repository contains none (`.gitignore` blocks common
-video extensions, and the Makefiles never reference one). Upload an MP4 you have the right to
-use in the LuCI page, or set `media_path` in `/etc/config/rickroll` to a file already on the
+video extensions, and the Makefiles never reference one). Upload an MP4 or WebM you have the right
+to use in the LuCI page, or set `media_path` in `/etc/config/rickroll` to a file already on the
 router (a USB stick works).
 
 Because every guest on the decoy network can fetch this file, it is vetted by **what it is**,
@@ -143,7 +203,8 @@ not by its name. `apply` (and the status page) accept `media_path` only if:
   renamed to `.mp4` is refused; a real video without an extension is fine.
 
 The uhttpd video handler checks again on every request that the file is still a regular file at
-the recorded real path with the recorded type. A path that does not exist yet is not an error
+the recorded real path with the recorded type. The portal page requests the video only after the
+visitor presses the button. A path that does not exist yet is not an error
 (the portal page then says there is no video); a path that exists but fails the checks makes
 `apply` refuse, with the reason in the log.
 
@@ -180,8 +241,9 @@ uses what a stock OpenWrt already runs:
    the router's own address, which serves the portal, stays reachable).
 4. A firewall `redirect` sends **all** TCP port 80 arriving from the decoy zone to a dedicated
    uhttpd instance on `<ipaddr>:2080`, whatever address was requested. The decoy zone otherwise
-   rejects everything except DHCP, DNS and that port, so guests reach neither the LAN, the
-   router's own services nor the internet.
+   rejects everything except DHCP and DNS, so guests reach neither the LAN, the router's other
+   services nor the internet. No rule opens port 2080 itself: fw4 accepts the redirected
+   connections on its own, and a direct connection to the port is refused.
 5. That uhttpd serves the portal page at `/` and answers every other URL with
    `302 -> http://192.168.253.1/`. That is what the phones' connectivity probes
    (`generate_204`, `hotspot-detect.html`, `connecttest.txt`, ...) see, so they conclude they
@@ -190,14 +252,12 @@ uses what a stock OpenWrt already runs:
    `uhttpd-mod-ucode`). uhttpd's own file handler ignores `Range` requests and does not pass
    that header to CGI scripts, and iOS Safari will not play a `<video>` without 206 responses.
 7. `rotate` picks SSIDs from `/etc/rickroll/names.txt` and is run by a cron line the package
-   manages (`# rickroll-managed`). To avoid wearing the flash, a rotation does **not** commit
-   the new names: netifd applies staged uci changes on reload, so `rotate` stages them, reloads
-   the radio, checks via `ubus` that the names are on air, then reverts the staged change
-   (nothing is written to `/etc/config/wireless`; the current names are kept in
-   `/tmp/rickroll/running`). If the check fails it commits as a fallback and logs it;
-   `rotate_persist 1` always commits. After a reboot, or any other wifi/network reload, the names
-   are the last *committed* ones until the next rotation. `apply` still commits (one write per
-   settings change).
+   manages (`# rickroll-managed`). To spare the storage, a rotation does **not** commit the new
+   names: netifd applies staged uci changes on reload, so `rotate` stages the name of every decoy
+   network, reloads the radio, checks via `ubus` that netifd has them on air, then reverts the
+   staged changes (nothing is written to `/etc/config/wireless`). If netifd did not pick them up
+   it commits as a fallback and logs it; `rotate_persist 1` always commits. If the radio is not up,
+   or the reload fails, it reports failure. `apply` still commits (one write per settings change).
 
 ### Why not openNDS?
 
@@ -210,22 +270,24 @@ reason; safety was.
 
 ## Flash wear
 
-Measured on the tested router (ext4 overlay, `/sys/fs/ext4/<dev>/lifetime_write_kbytes` read
-before and after; the numbers are what the whole system wrote, not only this package):
+Measured on the tested router with 0.1.0-r1. **Its overlay is an ext4 USB stick (extroot), not the
+router's internal NAND**, which has not been measured. `/sys/fs/ext4/<dev>/lifetime_write_kbytes`
+was read before and after; the numbers are what the whole system wrote, not only this package:
 
-| Case | Written to flash |
+| Case | Written |
 |---|---|
 | Enabled and idle, 5 minutes | 0 KiB |
 | 10 rotations, default RAM-only mode | 11,776 KiB (about 1.2 MB each) |
 | 10 rotations with `rotate_persist 1` | 13,136 KiB (about 1.3 MB each) |
 | A plain `wifi reload radio0`, no package involved | about 1,068 KiB |
 
-So almost all of the cost is the router's own `wifi reload`, which writes roughly 1 MB every time
-whatever the package does; avoiding the commit of the SSID names saves only the last ~0.1 MB. At the
+So almost all of the cost is the router's own `wifi reload`, which wrote roughly 1 MB every time
+whatever the package did; avoiding the commit of the SSID names saves only the last ~0.1 MB. At the
 default 15 minutes (96 rotations a day) that is about 1.1 MB x 96 = 105 MB a day, or **about 38 GB
-a year**. Whether that matters depends on your flash; at 60 minutes it is about 9.6 GB a year, and
+a year**. Whether that matters depends on your storage; at 60 minutes it is about 9.6 GB a year, and
 with `rotate_interval 0` the package writes nothing at all while running. The measurement was done
-once, on one router and one filesystem, and other devices (UBI, different overlay) will differ.
+once, on one router and one filesystem. An internal UBIFS overlay, which compresses and wears
+differently, may well give other figures.
 
 ## Responsible use and privacy
 
@@ -238,7 +300,7 @@ once, on one router and one filesystem, and other devices (UBI, different overla
 * The portal text ("Your connection requires verification.", editable) is deliberately
   deceptive in the way a joke is; the page has no form, asks for no password or personal data,
   and never will. Do not turn it into one.
-* Guests get no internet, no access to your LAN and no access to the router's own services.
+* Guests get no internet, no access to your LAN, and of the router only DHCP, DNS and the portal.
 
 **What the page and the package actually do and log.**
 
@@ -255,38 +317,43 @@ once, on one router and one filesystem, and other devices (UBI, different overla
   name, and depending on your system's log settings hostapd or dnsmasq may log association events
   or DNS queries (`logdhcp`, `logqueries`; both are off by default). On the tested router a check
   of the system log found only the access points' own MAC addresses, no guest addresses.
-* Nothing is sent anywhere outside the router.
+* **Guests' DNS lookups do leave the router.** dnsmasq forwards them to your upstream resolver
+  like anyone else's (from the router's address, over whatever route the router uses, a VPN
+  included). Phones look up connectivity-check hosts and whatever their apps want, so that
+  resolver sees those names.
+* The package has no telemetry and sends nothing of its own anywhere.
 
 ## Tests
 
 ```sh
-tests/run.sh                 # needs bash and Python 3 (or PYTHON=/path/to/python)
+tests/run.sh                 # Linux: bash, flock, Python 3 (or PYTHON=/path/to/python)
 SH=dash tests/run.sh         # run the package scripts under a stricter shell
 node tests/luci-view.test.js # the LuCI page logic; needs only Node.js
+node tests/portal.test.js    # the portal page's script
 ```
 
 `tests/run.sh` runs the real, unmodified scripts in a throw-away fake root filesystem. It
 rewrites their absolute paths into the sandbox and puts stubs first on `PATH`: a small `uci`
 clone (`tests/stubs/uci.py`, which reads and writes real UCI files and tracks staged versus
-committed changes), plus fake `logger`, `wifi`, `ubus`, `ip`, `pidof`, `netstat`, `jshn.sh` and
-`/etc/init.d/*` that record what was called. It covers enabling, no-op re-applies, setting
+committed changes), plus fake `logger`, `wifi`, `ubus`, `jsonfilter`, `ip`, `pidof`, `netstat`,
+`jshn.sh` and `/etc/init.d/*` that record what was called. Failures of `uci`, the reloads and the
+radio can be injected. It covers enabling, no-op re-applies, setting
 changes, rotation and the `#` placeholder (including that rotation leaves the committed
 config untouched, and falls back to a commit if netifd does not take the staged names),
 teardown and re-enable, refusing to overwrite foreign config (also leftovers of an older
 hand-built setup), removal never touching a hand-built dnsmasq setup, cross-SSID bridge
 isolation, `portal_hostname`, the visitor hook, status JSON and page rendering. Regression tests
-for the validation and safety behaviour cover: malformed and overlapping addresses (configured
-and live), gateway/DNS conflicts, DHCP pool boundaries, lease times, rotation intervals,
-ports and switches, "an invalid change leaves the working setup untouched", the video rules
-(symlinks, non-video content with a video name, system locations, directories, pipes,
-unusual names, accepted odd-but-valid files), lock behaviour (busy, stale, waiting,
-simultaneous runs, release on error) and removal leaving nothing behind in `/tmp`.
-The suite currently has **1,029 assertions**.
+for the validation and safety behaviour cover: the validation list above; other people's pending
+changes surviving untouched; failed writes, commits and reloads, and their retry; a failed
+teardown during uninstall; `enabled` values; firewall ownership and upgrade; the portal port;
+rotation against what is really on air; video rules and replacement; the lock (busy, killed
+holder, waiting, many contenders) and removal leaving nothing behind.
+The suite currently has **1,261 assertions**.
 
-The tests contain no machine-specific paths; they need `bash`, a POSIX `sh`, `python3` (or
-`PYTHON=...`) and standard tools. Symbolic-link and named-pipe cases are skipped where the
-platform cannot create them. It runs a few minutes on Linux (each fake `uci` call is a Python
-start-up, so it is much slower on Windows). To mimic the router, run it with BusyBox's shell and applets:
+The tests contain no machine-specific paths; they need `bash`, a POSIX `sh`, `flock`, `python3`
+(or `PYTHON=...`) and standard tools, so run them on Linux (Git Bash on Windows has no `flock`).
+Symbolic-link and named-pipe cases are skipped where the platform cannot create them. A run takes
+on the order of 12 minutes (each fake `uci` call is a Python start-up). To mimic the router, run it with BusyBox's shell and applets:
 
 ```sh
 mkdir bb; for a in awk sed grep tr cut sort head tail wc cmp md5sum basename dirname cat date uniq readlink; do
@@ -296,7 +363,7 @@ PATH="$PWD/bb:$PATH" SH="busybox sh" tests/run.sh
 
 What it **cannot** tell you: how the real `uci`, `procd`, `netifd`, `fw4`, `uhttpd` and LuCI
 behave. The stubs only model what the scripts rely on, so a green run means the logic is
-self-consistent; the router tests above are what show it works there.
+self-consistent, not that it works on a router.
 
 ### Real-stack checks
 
@@ -309,6 +376,10 @@ rootfs (e.g. a container of the official `openwrt/rootfs` image with those insta
 Keep `uhttpd`, `ucode` and `uhttpd-mod-ucode` at matching versions; a mismatch makes uhttpd
 fail with "Unable to open ucode handler: Bad address".
 
+`tests/real-firewall.sh` checks what a guest can reach: it loads a `fw4 print` ruleset from an
+OpenWrt system with rickroll applied into a throw-away network namespace, listens on several
+ports there and connects from a second one. Needs root; see the comment at its top.
+
 ## Installing
 
 The packages are not in any feed yet; install the two `.apk` files you built (see below):
@@ -316,7 +387,7 @@ The packages are not in any feed yet; install the two `.apk` files you built (se
 ```sh
 apk update
 apk upgrade uhttpd uhttpd-mod-ubus     # keep these at the same version as the plugin below
-apk add --allow-untrusted ./rickroll-0.1.0-r2.apk ./luci-app-rickroll-0.1.0-r3.apk
+apk add --allow-untrusted ./rickroll-0.1.0-r3.apk ./luci-app-rickroll-0.1.0-r4.apk
 ```
 
 `--allow-untrusted` is needed because the local packages are unsigned. The package depends on
@@ -327,6 +398,9 @@ apk add --allow-untrusted ./rickroll-0.1.0-r2.apk ./luci-app-rickroll-0.1.0-r3.a
 It installs disabled. Enable it in LuCI (Services -> Rickroll) or with
 `uci set rickroll.main.enabled=1; uci commit rickroll`. If `apply` refuses, `logread -e rickroll`
 says why.
+
+Upgrading from an earlier build is the same `apk add`. The configuration is applied again once
+(the radio restarts), which also removes the portal-port firewall rule that earlier versions added.
 
 ## Uninstalling
 
@@ -339,6 +413,12 @@ networks, bridge, firewall zone, web instance, DHCP entries, cron line and the f
   `enabled 1` the decoy comes back immediately.
 * Your video. The package never deletes it; it lives wherever `media_path` points
   (normally `/etc/luci-uploads/`).
+
+**If the teardown fails** (other uncommitted changes, a failed commit or reload), the package's
+pre-removal script reports `TEARDOWN FAILED` and apk prints an `ERROR`, but **apk removes the
+package anyway and still exits 0**. The decoy is then still configured, so the script first copies
+what is needed to `/etc/rickroll/teardown`. Fix the cause (`logread -e rickroll`), then run
+`sh /etc/rickroll/teardown/apply remove`.
 
 For a full purge afterwards: `rm -f /etc/config/rickroll /etc/rickroll/names.txt`, and delete
 the video yourself if you want it gone. (See also the note about empty firewall chains under
@@ -376,9 +456,10 @@ video): archive those separately with `tar`.
 
 ## Open questions / TODO
 
+* The current versions still need to run on the router, with real clients.
 * Untested: iOS / iPadOS / macOS captive sheets, 5/6 GHz decoys, other routers and targets,
   OpenWrt versions other than 25.12.5.
-* Needs more time on the router: how it behaves over weeks (a soak test is in progress).
+* Needs more time on the router: how it behaves over weeks (a soak test of 0.1.0-r1 is in progress).
 * The flash-write numbers are from one router; measure yours with
   `/sys/fs/ext4/<dev>/lifetime_write_kbytes` before relying on a short interval.
 * The decoy shares its radio with whatever else is on it; see [Known limitations](#known-limitations).

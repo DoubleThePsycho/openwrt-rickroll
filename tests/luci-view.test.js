@@ -29,8 +29,11 @@ global.L = { resolveDefault: (p, d) => p.catch(() => d), env: { cgi_base: '/cgi-
 const calls = [];
 const rec = (n, v) => { calls.push(n); return v; };
 let uploadResult = { ok: true, status: 200, json: async () => ({ size: 5, checksum: 'x' }) };
+// what the next fs.exec of a given command returns
+const execResults = {};
 const fsStub = {
-	exec: async (c, a) => rec('exec ' + c + ' ' + (a||[]).join(' ')),
+	exec: async (c, a) => { calls.push('exec ' + c + ' ' + (a||[]).join(' ')); return execResults[c] || { code: 0, stdout: '', stderr: '' }; },
+	remove: async p => rec('remove ' + p),
 	exec_direct: async () => ({}), read: async () => 'A\nB\n',
 	write: async (p, t) => rec('write ' + p + ' ' + JSON.stringify(t))
 };
@@ -48,7 +51,10 @@ class Value {
 }
 class TextValue extends Value {}
 const form = { Value, TextValue, Button: class extends Value {}, Flag: Value, ListValue: class extends Value { value(){} }, FileUpload: Value,
-	Map: class { constructor(){ this.secs = []; } section(C, ...a) { const s = new C(); s.args = a; s.children = []; s.option = (O, n, ...r) => { const o = new O(); o.name = n; s.children.push(o); return o; }; s.render = () => E('div', {}, [ E('h3', {}, 'Wi-Fi name list') ]); this.secs.push(s); return s; }
+	Map: class { constructor(){ this.secs = []; }
+		/* like LuCI: parse everything, run the callback only if all of it was accepted */
+		save(cb) { return Promise.all(this.parsers.map(f => f())).then(cb).then(() => { calls.push('uci save'); }); }
+		section(C, ...a) { const s = new C(); s.args = a; s.children = []; s.option = (O, n, ...r) => { const o = new O(); o.name = n; s.children.push(o); return o; }; s.render = () => E('div', {}, [ E('h3', {}, 'Wi-Fi name list') ]); this.secs.push(s); return s; }
 		render() { return Promise.resolve(E('div', {})); } },
 	NamedSection: class {}
 };
@@ -80,7 +86,7 @@ const page = run(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
 	// find the option classes via a second render capturing the map
 	let map; const OrigMap = form.Map; form.Map = class extends OrigMap { constructor(...a){ super(...a); map = this; } };
 	const page2 = new Function('view','form','uci','fs','ui','poll','dom','request','rpc', src)(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
-	await page2.render.call({}, data);
+	await page2.render(data);
 	const main = map.secs[0], names = map.secs[1];
 	const video = main.children.find(o => o.name === 'media_path');
 	const nv = names.children[0];
@@ -96,7 +102,11 @@ const page = run(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
 	console.log('names value');
 	ok(nv.cfgvalue() === 'One\nTwo\n', 'cfgvalue is the file text');
 	calls.length = 0; await nv.write('main', 'X\r\nY\n\n\n');
-	ok(calls[0] === 'write /etc/rickroll/names.txt "X\\nY\\n"', 'write normalises line endings and trailing blanks');
+	ok(calls.length === 0, 'write() only remembers the text');
+	await nv.flush();
+	ok(calls[0] === 'write /etc/rickroll/names.txt "X\\nY\\n"', 'flush() writes it, line endings and trailing blanks normalised');
+	calls.length = 0; await nv.flush();
+	ok(calls.length === 0, 'nothing left to flush');
 	ok(nv.validate('main', 'short\nFree WiFi ###\n') === true, 'valid names accepted');
 	ok(nv.validate('main', 'a'.repeat(33)) !== true, 'over-long name rejected');
 	ok(nv.validate('main', 'a'.repeat(32)) === true, 'exactly 32 bytes accepted');
@@ -104,17 +114,37 @@ const page = run(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
 	ok(nv.validate('main', 'x\\#' + 'a'.repeat(30)) === true, 'escaped \\# counts as one byte');
 	ok(nv.remove() === undefined, 'remove() does not delete anything');
 
-	console.log('rotate now writes the list, then rotates');
-	nv.getUIElement().v = 'New1\nNew2\n'; calls.length = 0;
+	console.log('Save and Save & Apply');
+	map.parsers = [ async () => nv.write('main', 'Kept\n') ];
+	calls.length = 0;
+	await page2.handleSave();
+	ok(calls.join('|') === 'write /etc/rickroll/names.txt "Kept\\n"|uci save', 'form accepted: name file written, then uci saved');
+	map.parsers = [ async () => nv.write('main', 'Rejected\n'), async () => { throw new Error('invalid'); } ];
+	calls.length = 0; let failed = false;
+	try { await page2.handleSave(); } catch (e) { failed = true; }
+	ok(failed && calls.length === 0, 'another field invalid: names not written, nothing saved, Apply not reached');
+	map.parsers = [];
+	calls.length = 0;
+	await page2.handleSave();
+	ok(calls.join('|') === 'uci save', 'the rejected text is not written by a later save');
+
+	console.log('rotate now');
+	nv.fileText = 'Saved\n'; nv.getUIElement().v = 'Saved\n'; calls.length = 0; notes.length = 0;
 	await rot.onclick({}, 'main');
-	ok(calls[0].startsWith('write /etc/rickroll/names.txt "New1\\nNew2\\n"') && calls[1] === 'exec /etc/init.d/rickroll rotate', 'save then rotate');
-	ok(notes.pop() === 'Names saved and rotated.', 'success notice');
-	nv.getUIElement().v = 'a'.repeat(40); calls.length = 0;
+	ok(calls.join('|') === 'exec /etc/init.d/rickroll rotate', 'only rotates: nothing is written');
+	ok(notes.join() === 'Names rotated.', 'success notice');
+	nv.getUIElement().v = 'Edited\n'; calls.length = 0; notes.length = 0;
 	await rot.onclick({}, 'main');
-	ok(calls.length === 0, 'invalid list: nothing written, nothing rotated');
-	nv.getUIElement().v = '  \n\n'; calls.length = 0; notes.length = 0;
+	ok(calls.join('|') === 'exec /etc/init.d/rickroll rotate' && /unsaved changes to the list were not used/.test(notes[0]), 'unsaved edits are left alone, and the notice says so');
+	execResults['/etc/init.d/rickroll'] = { code: 1, stderr: 'rotate: radio0 is not up; the names were not changed\n' };
+	notes.length = 0;
 	await rot.onclick({}, 'main');
-	ok(calls.length === 0 && notes[0] === 'The name list is empty.', 'empty list: nothing written, nothing rotated');
+	ok(notes.length === 1 && /^Rotating failed: rotate: radio0 is not up/.test(notes[0]), 'non-zero exit: reported as failure, with the reason');
+	execResults['/etc/init.d/rickroll'] = { code: 2 };
+	notes.length = 0;
+	await rot.onclick({}, 'main');
+	ok(notes[0] === 'Rotating failed: exit code 2', 'failure without output still reported');
+	delete execResults['/etc/init.d/rickroll'];
 
 	console.log('video value');
 	ok(video.validate('main', 'relative.mp4') !== true, 'relative path rejected');
@@ -129,25 +159,56 @@ const page = run(view, form, uci, fsStub, ui, poll, dom, requestStub, rpc);
 	ok(video.parsed === 1 && !calls.some(c => c.startsWith('post')) && modal.length === 0, 'no file chosen: normal save, no upload');
 	// choose a file
 	const chooser = find(widget, 'div').kids[0].kids[2];
-	chooser.attrs.change({ target: { files: [ { name: 'clip.mp4', size: 5 } ], value: 'x' } });
-	ok(video.pendingFile && video.getUIElement().v === '/etc/luci-uploads/rickroll.mp4', 'choosing a file only stages it and fills the path');
-	ok(!calls.some(c => c.startsWith('post')), 'nothing uploaded before Save & Apply');
+	const choose = name => chooser.attrs.change({ target: { files: [ { name, size: 5 } ], value: 'x' } });
+	const chosen = () => video.getUIElement().v;
+	choose('clip.mp4');
+	const first = chosen();
+	ok(video.pendingFile && /^\/etc\/luci-uploads\/rickroll-upload-\d+\.mp4$/.test(first), 'choosing a file only stages it, under a new name');
+	ok(!calls.some(c => c.startsWith('post')), 'nothing uploaded before Save');
 	calls.length = 0; modal.length = 0;
 	await video.parse('main');
-	ok(calls[0] === 'exec /bin/mkdir -p /etc/luci-uploads' && calls[1] === 'post /cgi-bin/cgi-upload /etc/luci-uploads/rickroll.mp4', 'Save: mkdir, then upload to the fixed path');
-	ok(video.pendingFile === null && video.parsed === 2 && video.lastForce === true, 'then the path is stored (forced) and the pending file cleared');
-	ok(modal.join() === 'show,hide', 'progress modal shown and removed');
+	ok(calls[0] === 'exec /bin/mkdir -p /etc/luci-uploads' && calls[1] === 'post /cgi-bin/cgi-upload ' + first, 'Save: mkdir, then upload to the new name');
+	ok(calls[2] === 'exec /usr/libexec/rickroll/render --check-media ' + first, 'then the router checks the file');
+	ok(video.pendingFile === null && video.parsed === 2, 'then the path is stored and the pending file cleared');
+	ok(!calls.some(c => c.startsWith('remove')) && modal.join() === 'show,hide', 'nothing removed; progress modal shown and closed');
+	await new Promise(r => setTimeout(r, 5));
+	choose('clip.WEBM');
+	ok(/\.webm$/.test(chosen()) && chosen() !== first, 'WebM keeps its extension, and every upload has its own name');
+
 	// failed upload
-	chooser.attrs.change({ target: { files: [ { name: 'b.mp4', size: 5 } ], value: 'x' } });
+	choose('b.mp4');
 	uploadResult = { ok: false, status: 500, statusText: 'Server Error', json: async () => ({}) };
-	modal.length = 0; let err = null;
+	calls.length = 0; modal.length = 0; let err = null;
 	try { await video.parse('main'); } catch (e) { err = e; }
 	ok(err && /Uploading the video failed: Server Error/.test(err.message), 'failed upload: save aborted with a clear message');
-	ok(video.pendingFile !== null && video.parsed === 2 && modal.join() === 'show,hide', 'file stays staged, config not changed, modal removed');
+	ok(video.parsed === 2 && calls.includes('remove ' + chosen()) && modal.join() === 'show,hide', 'config not changed, partial file removed, modal closed');
+	ok(!calls.some(c => c.startsWith('remove') && c !== 'remove ' + chosen()), 'no other file is removed');
 	// size mismatch
 	uploadResult = { ok: true, status: 200, json: async () => ({ size: 4 }) }; err = null;
 	try { await video.parse('main'); } catch (e) { err = e; }
 	ok(err && /stored 4 bytes, expected 5/.test(err.message), 'size mismatch detected');
+	// the router refuses the content
+	uploadResult = { ok: true, status: 200, json: async () => ({ size: 5 }) }; err = null;
+	execResults['/usr/libexec/rickroll/render'] = { code: 3, stderr: 'render: not an MP4 or WebM video\n' };
+	calls.length = 0;
+	try { await video.parse('main'); } catch (e) { err = e; }
+	ok(err && /failed: not an MP4 or WebM video$/.test(err.message), 'refused content: save aborted with the reason');
+	ok(video.parsed === 2 && calls.includes('remove ' + chosen()), 'and the refused file is removed');
+	delete execResults['/usr/libexec/rickroll/render'];
+
+	// typing another path drops the chosen file
+	choose('c.mp4');
+	const wrapper = widget.attrs.input;
+	wrapper({ target: chooser });
+	ok(video.pendingFile !== null, 'events from the file chooser do not drop it');
+	video.getUIElement().v = '/mnt/usb/other.mp4';
+	wrapper({ target: {} });
+	ok(video.pendingFile === null, 'editing the path drops the pending upload');
+	choose('d.mp4');
+	video.getUIElement().v = '/mnt/usb/other.mp4'; // changed without an input event
+	calls.length = 0; modal.length = 0;
+	await video.parse('main');
+	ok(!calls.some(c => c.startsWith('post')) && video.parsed === 3 && video.pendingFile === null, 'saving a changed path never uploads over it');
 
 	console.log(fails ? ('\n' + fails + ' FAILED') : '\nall passed');
 	process.exit(fails ? 1 : 0);

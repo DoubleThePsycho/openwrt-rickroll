@@ -1,16 +1,27 @@
 #!/bin/sh
 # Test stub for `ubus call network.wireless status`: prints what the `wifi` stub
-# last "loaded", in the same shape and indentation as the real thing.
+# last "loaded", in the same shape as the real thing. STUB_RADIO_DOWN=1 reports
+# radios that are not up.
 [ "$1" = call ] && [ "$2" = network.wireless ] && [ "$3" = status ] || exit 4
 f="$STUB_ROOT/run/netifd-wireless"
-printf '{\n\t"radio0": {\n\t\t"up": true,\n\t\t"interfaces": [\n'
-first=1
-if [ -f "$f" ]; then
-	while IFS="$(printf '\t')" read -r sec ssid; do
-		esc="$(printf '%s' "$ssid" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-		[ "$first" = 1 ] || printf ',\n'
-		first=0
-		printf '\t\t\t{\n\t\t\t\t"section": "%s",\n\t\t\t\t"config": {\n\t\t\t\t\t"mode": "ap",\n\t\t\t\t\t"ssid": "%s"\n\t\t\t\t}\n\t\t\t}' "$sec" "$esc"
-	done < "$f"
-fi
-printf '\n\t\t]\n\t}\n}\n'
+up=true
+[ "${STUB_RADIO_DOWN:-0}" = 1 ] && up=false
+printf '{'
+sep=""
+for radio in radio0 radio1; do
+	printf '%s\n\t"%s": {\n\t\t"up": %s,\n\t\t"pending": false,\n\t\t"interfaces": [' "$sep" "$radio" "$up"
+	sep=","
+	first=""
+	n=0
+	if [ -f "$f" ] && [ "$up" = true ]; then
+		while IFS="$(printf '\t')" read -r dev sec ssid; do
+			[ "$dev" = "$radio" ] || continue
+			esc="$(printf '%s' "$ssid" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+			printf '%s\n\t\t\t{ "section": "%s", "ifname": "phy-ap%s", "config": { "mode": "ap", "ssid": "%s" } }' "$first" "$sec" "$n" "$esc"
+			first=","
+			n=$((n + 1))
+		done < "$f"
+	fi
+	printf '\n\t\t]\n\t}'
+done
+printf '\n}\n'

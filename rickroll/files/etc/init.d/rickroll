@@ -21,8 +21,10 @@ stop_service() {
 }
 
 reload_service() {
-	# Rotate only if apply accepted the configuration.
-	/usr/libexec/rickroll/apply apply && /usr/libexec/rickroll/rotate
+	# Rotate only if apply accepted the configuration, and there is something to rotate.
+	/usr/libexec/rickroll/apply apply || return 1
+	[ "$(uci -q get rickroll.main.enabled)" = 1 ] || return 0
+	/usr/libexec/rickroll/rotate
 }
 
 service_triggers() {
@@ -33,7 +35,8 @@ service_triggers() {
 }
 
 rotate() {
-	/usr/libexec/rickroll/rotate
+	# Someone is waiting for the answer ("Rotate now"), so do not queue for long.
+	RICKROLL_LOCK_WAIT="${RICKROLL_LOCK_WAIT:-10}" /usr/libexec/rickroll/rotate
 }
 
 force() {

@@ -18,24 +18,26 @@ prefix="${ip%.*}."
 
 json_init
 json_add_boolean enabled "$([ "$(get enabled 0)" = 1 ] && echo 1 || echo 0)"
-json_add_boolean applied "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && echo 1 || echo 0)"
+# Applied: our sections are there and the last run that changed them succeeded.
+json_add_boolean applied "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && [ -f /etc/rickroll/applied.sig ] && echo 1 || echo 0)"
 json_add_boolean redirect "$([ -n "$(uci -q get firewall.rickroll_http)" ] && echo 1 || echo 0)"
 json_add_boolean web_up "$(netstat -ln 2> /dev/null | grep -q "$ip:$port " && echo 1 || echo 0)"
 
+# What netifd really has on air (the committed names can differ, see rotate).
+radio="$(get radio radio0)"
+wireless="$(ubus call network.wireless status 2> /dev/null)"
+on_air() { jsonfilter -s "$wireless" -e "@['$radio']$1" 2> /dev/null; }
 json_add_array ssids
-if [ -s "$STATE/running" ]; then
-	# Rotation keeps the names it put on air in RAM (see rotate); they can differ
-	# from the committed config, which is what uci shows.
-	while IFS="$(printf '\t')" read -r idx st name; do
-		[ "$st" = on ] && json_add_string "" "$name"
-	done < "$STATE/running"
-else
+if [ -n "$wireless" ] && [ "$(on_air .up)" = true ]; then
 	for s in $(uci -q show wireless | sed -n 's/^wireless\.\(rickroll_ap[0-9]*\)=wifi-iface$/\1/p' | sort -V); do
-		[ "$(uci -q get "wireless.$s.disabled")" = 1 ] && continue
-		json_add_string "" "$(uci -q get "wireless.$s.ssid")"
+		iface=".interfaces[@.section=\"$s\"]"
+		[ -n "$(on_air "$iface.ifname")" ] && json_add_string "" "$(on_air "$iface.config.ssid")"
 	done
 fi
 json_close_array
+
+# Why the last apply / remove did not (fully) work, if it did not.
+json_add_string problem "$(cat "$STATE/problem" 2> /dev/null)"
 
 clients=0
 [ -f /tmp/dhcp.leases ] && clients="$(awk -v p="$prefix" 'index($3, p) == 1' /tmp/dhcp.leases | wc -l)"

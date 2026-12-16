@@ -10,10 +10,12 @@
 		},
 		"write": {
 			"uci": [ "rickroll" ],
+			"ubus": { "file": [ "exec", "remove", "write" ] },
 			"cgi-io": [ "upload" ],
 			"file": {
 				"/etc/rickroll/names.txt": [ "write" ],
 				"/etc/init.d/rickroll rotate": [ "exec" ],
+				"/usr/libexec/rickroll/render --check-media /etc/luci-uploads/rickroll-upload-*": [ "exec" ],
 				"/bin/mkdir -p /etc/luci-uploads": [ "exec" ],
 				"/etc/luci-uploads/*": [ "write" ]
 			}

@@ -3,8 +3,9 @@
 # re-read the wireless config (staged changes included, like the real netifd)
 # and remember the SSIDs it was given, for the `ubus` stub to report.
 # STUB_NETIFD_BLIND=1 makes it read only the committed config, which simulates
-# a netifd that does not see staged changes.
+# a netifd that does not see staged changes. STUB_WIFI_FAIL=1 makes it fail.
 echo "wifi $*" >> "$STUB_ROOT/calls.log"
+[ "${STUB_WIFI_FAIL:-0}" = 1 ] && exit 1
 [ "$1" = reload ] || exit 0
 mkdir -p "$STUB_ROOT/run"
 [ "${STUB_NETIFD_BLIND:-0}" = 1 ] && export UCI_COMMITTED_ONLY=1
@@ -12,6 +13,6 @@ out="$STUB_ROOT/run/netifd-wireless"
 : > "$out"
 for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
 	[ "$(uci -q get "wireless.$s.disabled")" = 1 ] && continue
-	printf '%s\t%s\n' "$s" "$(uci -q get "wireless.$s.ssid")" >> "$out"
+	printf '%s\t%s\t%s\n' "$(uci -q get "wireless.$s.device")" "$s" "$(uci -q get "wireless.$s.ssid")" >> "$out"
 done
 exit 0

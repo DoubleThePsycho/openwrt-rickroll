@@ -1,24 +1,31 @@
 #!/bin/sh
 # Pick SSIDs for the decoy networks from /etc/rickroll/names.txt.
 #
-# Usage: rotate          change the SSIDs on air and reload the radio if they changed
+# Usage: rotate          change the SSIDs on air and reload the radio
 #        rotate stage    only stage the SSIDs in uci (used by apply, which
 #                        commits and reloads everything itself)
+# Exit status: 0 done (or nothing to change), 1 failed, 2 rickroll is disabled.
 #
 # Flash wear: names change every few minutes, and committing them would rewrite
 # /etc/config/wireless each time. netifd reads staged (uncommitted) uci changes
 # on reload, so by default rotate stages the names, reloads the radio, checks
-# that netifd really picked them up, and then reverts ONLY the options it set.
-# The running names then live in RAM ($TMP/running) and nothing is written to
-# flash. If the check fails it falls back to a normal commit (and says so in the
-# log). Set `rotate_persist 1` to always commit instead. After a reboot the names
-# are whatever was last committed (by apply), until the next rotation.
+# that netifd really has them, and then reverts ONLY the options it set. The
+# names on air then live in netifd's memory and nothing is written to flash. If
+# netifd does not pick the staged names up it falls back to a normal commit (and
+# says so in the log). Set `rotate_persist 1` to always commit instead.
+#
+# netifd's state is the only record of what is on air. Any other reload (a reboot,
+# somebody else's wireless or network change) brings back the committed names, so
+# every rotation stages the name of EVERY decoy interface, never just the ones
+# that differ.
+#
+# Nothing is done while /etc/config/wireless has uncommitted changes that are not
+# ours: a reload would activate them and a commit would save them.
 #
 # Only one rotation / apply / remove runs at a time (see lock.sh).
 
 NAMES=/etc/rickroll/names.txt
 TMP=/tmp/rickroll
-RUNNING=$TMP/running
 MODE="$1"
 TAB="$(printf '\t')"
 
@@ -28,25 +35,38 @@ get() {
 	[ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
 }
 
+fail() {
+	logger -t rickroll "rotate: $*"
+	echo "rotate: $*" >&2
+	exit 1
+}
+
 # Not while apply (or another rotation) is changing the same config and radio.
 . /usr/libexec/rickroll/lock.sh
-take_lock || exit 1
+take_lock || { echo "rotate: another rickroll operation is running" >&2; exit 1; }
 
-[ "$(get enabled 0)" = 1 ] || exit 0
-[ -f "$NAMES" ] || { logger -t rickroll "rotate: $NAMES missing"; exit 1; }
+[ "$(get enabled 0)" = 1 ] || { echo "rotate: rickroll is not enabled" >&2; exit 2; }
+if [ ! -f "$NAMES" ]; then
+	# apply still sets everything up, with placeholder names
+	[ "$MODE" = stage ] && exit 0
+	fail "$NAMES missing"
+fi
 
 count="$(get ssid_count 3)"
 order="$(get ssid_order random)"
 radio="$(get radio radio0)"
+persist="$(get rotate_persist 0)"
 case "$count" in
 [1-8]) ;;
-*) logger -t rickroll "rotate: ssid_count must be 1-8; not rotating"; exit 1 ;;
+*) fail "ssid_count must be 1-8; not rotating" ;;
 esac
 case "$radio" in
-'' | *[!A-Za-z0-9_]*) logger -t rickroll "rotate: invalid radio name; not rotating"; exit 1 ;;
+'' | *[!A-Za-z0-9_]*) fail "invalid radio name; not rotating" ;;
 esac
+[ "$MODE" = stage ] || [ -z "$(foreign_changes wireless)" ] ||
+	fail "/etc/config/wireless has uncommitted changes that rickroll did not make; not rotating"
 
-mkdir -p "$TMP"
+mkdir -p "$TMP" || fail "cannot create $TMP"
 
 # Build the pool: strip CRs, expand placeholders, then drop blanks, duplicates
 # and anything over 32 bytes (measured after expansion, in bytes: LC_ALL=C).
@@ -77,101 +97,130 @@ else
 	head -n "$count" "$TMP/pool" > "$TMP/selected"
 fi
 
-# What is on air right now: $RUNNING ("index<TAB>on|off<TAB>name"), written by a
-# previous volatile rotation; otherwise the committed config.
-run_get() { # index field(2=state, 3=name)
-	[ -f "$RUNNING" ] || return 1
-	awk -F'\t' -v i="$1" -v f="$2" '$1 == i { print $f; found = 1 } END { exit !found }' "$RUNNING"
-}
-
-: > "$TMP/running.new"
-changed=0
-touched=""
+# What should be on air: "section<TAB>on|off<TAB>name" for each decoy interface.
+: > "$TMP/desired" || fail "cannot write in $TMP"
 i=1
 while [ "$i" -le "$count" ]; do
-	s="wireless.rickroll_ap$i"
 	# Only touch interfaces this package created.
-	[ "$(uci -q get "$s.rickroll_managed")" = 1 ] || { i=$((i + 1)); continue; }
-
-	name="$(sed -n "${i}p" "$TMP/selected")"
-	if cur_state="$(run_get "$i" 2)"; then
-		cur="$(run_get "$i" 3)"
-	else
-		cur="$(uci -q get "$s.ssid")"
-		[ "$(uci -q get "$s.disabled")" = 1 ] && cur_state=off || cur_state=on
-	fi
-
-	if [ -z "$name" ]; then
+	if [ "$(uci -q get "wireless.rickroll_ap$i.rickroll_managed")" = 1 ]; then
+		name="$(sed -n "${i}p" "$TMP/selected")"
 		# Not enough names for every SSID: switch the spare ones off.
-		if [ "$cur_state" != off ]; then
-			uci set "$s.disabled=1"; touched="$touched $s.disabled"; changed=1
-		fi
-		printf '%s\toff\t%s\n' "$i" "$cur" >> "$TMP/running.new"
-	else
-		if [ "$cur_state" = off ]; then
-			uci -q delete "$s.disabled"; touched="$touched $s.disabled"; changed=1
-		fi
-		if [ "$cur" != "$name" ]; then
-			uci set "$s.ssid=$name"; touched="$touched $s.ssid"; changed=1
-		fi
-		printf '%s\ton\t%s\n' "$i" "$name" >> "$TMP/running.new"
+		if [ -n "$name" ]; then state=on; else state=off; fi
+		printf 'rickroll_ap%s\t%s\t%s\n' "$i" "$state" "$name" >> "$TMP/desired"
 	fi
 	i=$((i + 1))
 done
 rm -f "$TMP/pool" "$TMP/selected"
 
-if [ "$MODE" = stage ]; then
-	rm -f "$TMP/running.new"
-	exit 0
-fi
-if [ "$changed" != 1 ]; then
-	rm -f "$TMP/running.new"
-	exit 0
-fi
+# Stage all of it; $touched lists what to revert afterwards.
+touched=""
+stage_names() {
+	local sec state name
+	while IFS="$TAB" read -r sec state name; do
+		if [ "$state" = off ]; then
+			uci set "wireless.$sec.disabled=1" || return 1
+			touched="$touched wireless.$sec.disabled"
+		else
+			if [ -n "$(uci -q get "wireless.$sec.disabled")" ]; then
+				uci -q delete "wireless.$sec.disabled" || return 1
+				touched="$touched wireless.$sec.disabled"
+			fi
+			uci set "wireless.$sec.ssid=$name" || return 1
+			touched="$touched wireless.$sec.ssid"
+		fi
+	done < "$TMP/desired"
+}
+revert_staged() {
+	local o
+	for o in $touched; do uci -q revert "$o"; done
+}
 
-# Did netifd pick the staged names up? (It reports each interface's ssid.)
+# netifd's view of the radio: is every decoy interface as desired?
+# (Kept in a variable: this status includes the Wi-Fi keys of every network, so
+# it must not end up in a file.)
+status_get() { jsonfilter -s "$wstatus" -e "@['$radio']$1" 2> /dev/null; }
+radio_up() {
+	wstatus="$(ubus call network.wireless status 2> /dev/null)" || return 1
+	[ "$(status_get .up)" = true ] && [ "$(status_get .pending)" != true ]
+}
+matches() {
+	local sec state name iface
+	radio_up || return 1
+	while IFS="$TAB" read -r sec state name; do
+		iface=".interfaces[@.section=\"$sec\"]"
+		if [ "$state" = on ]; then
+			[ -n "$(status_get "$iface.ifname")" ] &&
+				[ "$(status_get "$iface.config.ssid")" = "$name" ] || return 1
+		else
+			[ -z "$(status_get "$iface.ifname")" ] || return 1
+		fi
+	done < "$TMP/desired"
+}
 on_air() {
-	local tries="${RICKROLL_VERIFY_TRIES:-10}" hay ok idx st name needle
+	local tries="${RICKROLL_VERIFY_TRIES:-15}"
 	while [ "$tries" -gt 0 ]; do
-		hay="$(ubus call network.wireless status 2> /dev/null | tr -d ' \t\r\n')"
-		ok=1
-		while IFS="$TAB" read -r idx st name; do
-			[ "$st" = on ] || continue
-			needle="\"ssid\":\"$(printf '%s' "$name" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d ' ')\""
-			case "$hay" in *"$needle"*) ;; *) ok=0; break ;; esac
-		done < "$TMP/running.new"
-		[ "$ok" = 1 ] && return 0
+		matches && return 0
 		tries=$((tries - 1))
 		[ "$tries" -gt 0 ] && sleep "${RICKROLL_VERIFY_SLEEP:-2}"
 	done
 	return 1
 }
 
-wifi reload "$radio"
+if [ "$MODE" = stage ]; then
+	stage_names || fail "uci refused a change"
+	rm -f "$TMP/desired"
+	exit 0
+fi
 
-if [ "$(get rotate_persist 0)" = 1 ]; then
-	uci commit wireless
-	rm -f "$RUNNING" "$TMP/running.new"
-elif on_air; then
-	# Drop only our own staged options: nothing is left pending (LuCI shows no
-	# "unsaved changes") and nothing was written to flash.
-	for o in $touched; do uci -q revert "$o"; done
-	mv "$TMP/running.new" "$RUNNING"
+# Nothing to do if that is already on air (and, when persisting, already saved).
+committed() {
+	local sec state name
+	while IFS="$TAB" read -r sec state name; do
+		if [ "$state" = off ]; then
+			[ "$(uci -q get "wireless.$sec.disabled")" = 1 ] || return 1
+		else
+			[ "$(uci -q get "wireless.$sec.disabled")" != 1 ] &&
+				[ "$(uci -q get "wireless.$sec.ssid")" = "$name" ] || return 1
+		fi
+	done < "$TMP/desired"
+}
+if { [ "$persist" != 1 ] || committed; } && matches; then
+	echo "Names unchanged"
+	exit 0
+fi
+
+# Save the staged names. Checked again: someone may have edited meanwhile.
+commit_names() {
+	[ -z "$(foreign_changes wireless)" ] || {
+		revert_staged
+		fail "/etc/config/wireless gained uncommitted changes that rickroll did not make; names not saved"
+	}
+	uci commit wireless || { revert_staged; fail "could not save /etc/config/wireless"; }
+}
+
+stage_names || { revert_staged; fail "uci refused a change"; }
+wifi reload "$radio" 9>&- || { revert_staged; fail "wifi reload failed"; }
+if on_air; then
+	if [ "$persist" = 1 ]; then
+		commit_names
+	else
+		# Nothing is left pending (LuCI shows no "unsaved changes") and nothing
+		# was written to flash.
+		revert_staged
+	fi
 else
+	radio_up || { revert_staged; fail "$radio is not up; the names were not changed"; }
 	logger -t rickroll "rotate: netifd did not pick up the new names from staged config; committing them (one flash write)"
-	uci commit wireless
-	rm -f "$RUNNING" "$TMP/running.new"
+	commit_names
+	wifi reload "$radio" 9>&- || fail "wifi reload failed"
+	on_air || fail "the names were saved, but netifd does not report them on air"
 fi
 
 list=""
-i=1
-while [ "$i" -le "$count" ]; do
-	if [ -f "$RUNNING" ]; then
-		[ "$(run_get "$i" 2)" = on ] && list="${list:+$list | }$(run_get "$i" 3)"
-	else
-		[ "$(uci -q get "wireless.rickroll_ap$i.disabled")" = 1 ] || list="${list:+$list | }$(uci -q get "wireless.rickroll_ap$i.ssid")"
-	fi
-	i=$((i + 1))
-done
+while IFS="$TAB" read -r sec state name; do
+	[ "$state" = on ] && list="${list:+$list | }$name"
+done < "$TMP/desired"
+rm -f "$TMP/desired"
 logger -t rickroll "Rotated SSIDs: $list"
+echo "Rotated SSIDs: $list"
 exit 0

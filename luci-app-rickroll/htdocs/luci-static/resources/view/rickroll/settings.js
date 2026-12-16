@@ -12,7 +12,8 @@
 var NAMES_FILE = '/etc/rickroll/names.txt';
 var STATUS_CMD = '/usr/libexec/rickroll/status';
 var UPLOAD_DIR = '/etc/luci-uploads';
-var VIDEO_FILE = UPLOAD_DIR + '/rickroll.mp4';
+var UPLOAD_PREFIX = UPLOAD_DIR + '/rickroll-upload-';
+var RENDER_CMD = '/usr/libexec/rickroll/render';
 var MAX_NAME_BYTES = 32;
 
 function yesNo(v) {
@@ -30,11 +31,15 @@ function renderStatus(st) {
 		: '-';
 
 	var rows = [
-		[ _('Running'), yesNo(st.enabled && st.applied && st.redirect && st.web_up) ],
+		[ _('Running'), yesNo(st.enabled && st.applied && st.redirect && st.web_up && st.ssids && st.ssids.length > 0) ],
 		[ _('Broadcasting'), ssids ],
 		[ _('Devices seen since boot'), String(st.visits || 0) ],
 		[ _('Video file'), st.media_present ? _('Found') : _('Missing') ]
 	];
+
+	/* a refused or failed Save & Apply is otherwise only visible in the system log */
+	if (st.problem)
+		rows.push([ _('Last problem'), st.problem ]);
 
 	/* themes draw a separator above every row; the first one would sit right under the heading */
 	return E('table', { 'class': 'table' }, rows.map(function(r, i) {
@@ -75,10 +80,13 @@ function uploadTo(path, file) {
 
 /*
  * The video setting: a path field and an Upload button. Choosing a file does not
- * upload it yet; Save & Apply does (to a fixed name), then stores the path.
+ * upload it yet; Save and Save & Apply do. Every upload gets a new name, so the
+ * video in use is never overwritten: it keeps playing until the new one has been
+ * checked, saved and applied.
  */
 var VideoValue = form.Value.extend({
 	pendingFile: null,
+	pendingPath: null,
 
 	renderWidget: function(section_id, option_index, cfgvalue) {
 		var self = this;
@@ -86,7 +94,7 @@ var VideoValue = form.Value.extend({
 		var note = E('div', { 'class': 'cbi-value-description', 'style': 'margin-top:.4em' });
 		var chooser = E('input', {
 			'type': 'file',
-			'accept': 'video/mp4,.mp4',
+			'accept': 'video/mp4,video/webm,.mp4,.webm',
 			'style': 'display:none',
 			'change': function(ev) {
 				var file = ev.target.files && ev.target.files[0];
@@ -95,8 +103,9 @@ var VideoValue = form.Value.extend({
 					return;
 
 				self.pendingFile = file;
-				self.getUIElement(section_id).setValue(VIDEO_FILE);
-				dom.content(note, _('Selected: %s (%s). It replaces the current video when you press Save & Apply.')
+				self.pendingPath = UPLOAD_PREFIX + Date.now() + (/\.webm$/i.test(file.name) ? '.webm' : '.mp4');
+				self.getUIElement(section_id).setValue(self.pendingPath);
+				dom.content(note, _('Selected: %s (%s). It is uploaded and checked when you save; the current video stays until then.')
 					.format(file.name, formatSize(file.size)));
 				ev.target.value = '';
 			}
@@ -112,7 +121,16 @@ var VideoValue = form.Value.extend({
 		}, _('Upload…'));
 
 		var wrap = function(field) {
-			return E('div', {}, [
+			return E('div', {
+				/* typing another path drops the chosen file */
+				'input': function(ev) {
+					if (ev.target === chooser)
+						return;
+
+					self.pendingFile = null;
+					dom.content(note, '');
+				}
+			}, [
 				E('div', { 'style': 'display:flex; align-items:center; flex-wrap:wrap' }, [ field, button, chooser ]),
 				note
 			]);
@@ -123,22 +141,32 @@ var VideoValue = form.Value.extend({
 	},
 
 	parse: function(section_id) {
-		var self = this, file = this.pendingFile;
+		var self = this, file = this.pendingFile, path = this.pendingPath;
+
+		/* the field no longer points at the chosen file: the user changed it */
+		if (file && this.formvalue(section_id) !== path)
+			file = this.pendingFile = null;
 
 		if (!file)
 			return form.Value.prototype.parse.apply(this, arguments);
 
 		ui.showModal(null, E('p', { 'class': 'spinning' }, _('Uploading the video…')));
 
-		return uploadTo(VIDEO_FILE, file).then(function() {
-			self.pendingFile = null;
-			self.getUIElement(section_id).setValue(VIDEO_FILE);
-			self.forcewrite = true;
-			return form.Value.prototype.parse.call(self, section_id);
+		/* the router checks what the file really is before the path is stored */
+		return uploadTo(path, file).then(function() {
+			return fs.exec(RENDER_CMD, [ '--check-media', path ]);
+		}).then(function(res) {
+			if (res.code !== 0)
+				throw new Error(String(res.stderr || '').replace(/^render: /, '').trim() || _('the file was refused'));
 		}).catch(function(e) {
-			throw new Error(_('Uploading the video failed: %s').format(e.message));
-		}).finally(function() {
+			return L.resolveDefault(fs.remove(path), null).then(function() {
+				ui.hideModal();
+				throw new Error(_('Uploading the video failed: %s').format(e.message));
+			});
+		}).then(function() {
 			ui.hideModal();
+			self.pendingFile = null;
+			return form.Value.prototype.parse.call(self, section_id);
 		});
 	},
 
@@ -149,17 +177,31 @@ var VideoValue = form.Value.extend({
 	}
 });
 
-/* The name list lives in a file, not in uci, but it is saved together with everything else. */
+/*
+ * The name list lives in a file, not in uci. write() only remembers the new text;
+ * the view writes it once the whole form has been accepted.
+ */
 var NamesValue = form.TextValue.extend({
+	pendingText: null,
+
 	cfgvalue: function() {
 		return this.fileText;
 	},
 
 	write: function(section_id, value) {
-		var text = String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '') + '\n';
+		this.pendingText = String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '') + '\n';
+	},
 
-		this.fileText = text;
-		return fs.write(NAMES_FILE, text);
+	flush: function() {
+		var self = this, text = this.pendingText;
+
+		if (text == null)
+			return Promise.resolve();
+
+		return fs.write(NAMES_FILE, text).then(function() {
+			self.fileText = text;
+			self.pendingText = null;
+		});
 	},
 
 	remove: function() {},
@@ -180,6 +222,21 @@ var NamesValue = form.TextValue.extend({
 });
 
 return view.extend({
+	/*
+	 * Save (and Save & Apply, which calls this first): the name file is written
+	 * only after every field has validated and any upload has been accepted.
+	 * The file is not part of uci, so it takes effect on Save and is not undone
+	 * by LuCI's revert or rollback.
+	 */
+	handleSave: function(ev) {
+		var names = this.names;
+
+		names.pendingText = null;
+		return this.map.save(function() {
+			return names.flush();
+		});
+	},
+
 	load: function() {
 		return Promise.all([
 			uci.load('wireless'),
@@ -190,7 +247,7 @@ return view.extend({
 
 	render: function(data) {
 		var names = data[1], status = data[2];
-		var m, s, o;
+		var self = this, m, s, o;
 
 		m = new form.Map('rickroll', _('Rickroll'),
 			_('Broadcasts a few open decoy Wi-Fi networks with rotating names. ' +
@@ -218,12 +275,12 @@ return view.extend({
 		o.default = '15';
 
 		o = s.option(VideoValue, 'media_path', _('Video file'),
-			_('Upload an MP4 or enter the path of one already on the router. Uploading replaces ' +
-			  VIDEO_FILE + '. The file must really be an MP4 or WebM video (its contents are checked, ' +
-			  'not its name), and files in system folders such as /etc are refused. ' +
-			  'No video is bundled; use one you have the right to use.'));
+			_('Upload a video, or enter the path of one already on the router. It must really be ' +
+			  'MP4 or WebM (the contents are checked, not the name), and files in system folders ' +
+			  'such as /etc are refused. Uploads are stored in ' + UPLOAD_DIR + '; the previous one is ' +
+			  'kept until the next replacement. No video is bundled; use one you have the right to use.'));
 		o.rmempty = true;
-		o.placeholder = VIDEO_FILE;
+		o.placeholder = UPLOAD_DIR + '/video.mp4';
 
 		o = s.option(form.ListValue, 'radio', _('Radio'),
 			_('Which radio carries the decoy networks. 2.4 GHz is usually enough.'));
@@ -236,7 +293,8 @@ return view.extend({
 		var ns = m.section(form.NamedSection, 'main', 'rickroll', _('Wi-Fi name list'),
 			_('One name per line, 32 bytes at most. Each # becomes a random digit ' +
 			  '(for example "Free WiFi ###" gives "Free WiFi 417"); write \\# for a literal #. ' +
-			  'Avoid names that impersonate real organisations or authorities.'));
+			  'Avoid names that impersonate real organisations or authorities. ' +
+			  'The list is stored as soon as it is saved, even without Apply.'));
 		ns.addremove = false;
 
 		var namesOpt = o = ns.option(NamesValue, '_names');
@@ -247,33 +305,29 @@ return view.extend({
 		o.rmempty = false;
 		o.modalonly = false;
 
-		/* A stock button row under the list (no theme-specific placement): saves the list, then rotates */
+		/* A stock button row under the list (no theme-specific placement). Saves nothing. */
 		o = ns.option(form.Button, '_rotate', null,
-			_('Saves the list above, then changes the network names right away.'));
+			_('Changes the network names right away, using the settings and name list as last saved.'));
 		o.inputtitle = _('Rotate now');
 		o.inputstyle = 'action';
 		o.onclick = function(ev, section_id) {
-			var text = namesOpt.formvalue(section_id);
-			var ok = namesOpt.validate(section_id, text);
+			var typed = String(namesOpt.formvalue(section_id) || '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+			var unsaved = typed !== String(namesOpt.fileText || '').replace(/\n+$/, '');
 
-			if (ok !== true) {
-				ui.addNotification(null, E('p', ok));
-				return;
-			}
+			return fs.exec('/etc/init.d/rickroll', [ 'rotate' ]).then(function(res) {
+				if (res.code !== 0)
+					throw new Error(String(res.stderr || res.stdout || '').trim() || _('exit code %d').format(res.code));
 
-			if (!String(text).trim()) {
-				ui.addNotification(null, E('p', _('The name list is empty.')));
-				return;
-			}
-
-			return namesOpt.write(section_id, text).then(function() {
-				return fs.exec('/etc/init.d/rickroll', [ 'rotate' ]);
-			}).then(function() {
-				ui.addNotification(null, E('p', _('Names saved and rotated.')), 'info');
+				ui.addNotification(null, E('p', unsaved
+					? _('Names rotated. Your unsaved changes to the list were not used.')
+					: _('Names rotated.')), 'info');
 			}).catch(function(e) {
 				ui.addNotification(null, E('p', _('Rotating failed: %s').format(e.message)));
 			});
 		};
+
+		self.map = m;
+		self.names = namesOpt;
 
 		var statusBox = E('div', { 'id': 'rickroll-status' }, renderStatus(status));
 		poll.add(function() {

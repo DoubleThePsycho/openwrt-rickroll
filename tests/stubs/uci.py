@@ -2,17 +2,19 @@
 """Minimal stand-in for OpenWrt's `uci`, backed by plain files. TEST USE ONLY.
 
 Committed config lives in $UCI_ROOT/etc/config/<name> (real UCI file format).
-Staged (uncommitted) config lives in $UCI_ROOT/tmp/.uci/<name>, plus a
-<name>.dirty marker. Like the real tool, a config counts as "changed" after
-any mutation that alters state, even if the end result equals the committed
-state (e.g. delete + recreate), because real uci tracks a delta list.
+Staged (uncommitted) config lives in $UCI_ROOT/tmp/.uci/<name>, plus
+<name>.delta listing the changes in the format real `uci changes` prints. Like
+the real tool, a config counts as "changed" after any mutation that alters
+state, even if the end result equals the committed state (delete + recreate).
 
 Supported: get set add add_list del_list delete show export changes commit revert.
 UCI_COMMITTED_ONLY=1 makes every read ignore staged changes (a consumer that, unlike
 the real netifd, does not see them).
-Known simplifications: add_list ignores duplicates; `changes` prints a single
-marker line per config instead of the real delta syntax.
+UCI_FAIL="commit firewall;set dhcp.rickroll" makes commands that start with one
+of those strings fail, to test error handling.
+Known simplification: add_list ignores duplicates.
 """
+import copy
 import os
 import re
 import shlex
@@ -97,11 +99,37 @@ def need(c):
     return secs
 
 
-def save(c, secs):
+def delta(c):
+    try:
+        with open(staged_path(c) + ".delta", encoding="utf-8") as fh:
+            return fh.read().splitlines()
+    except OSError:
+        return []
+
+
+def set_delta(c, lines):
+    with open(staged_path(c) + ".delta", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("".join(line + "\n" for line in lines))
+
+
+def save(c, secs, change=None):
     os.makedirs(STAGE, exist_ok=True)
     with open(staged_path(c), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(dump(c, secs))
-    open(staged_path(c) + ".dirty", "w").close()
+    if change is not None:
+        set_delta(c, delta(c) + [change])
+
+
+def unstage(c):
+    for f in (staged_path(c), staged_path(c) + ".delta"):
+        if os.path.exists(f):
+            os.remove(f)
+
+
+def staged_configs():
+    if not os.path.isdir(STAGE):
+        return []
+    return [f[:-6] for f in sorted(os.listdir(STAGE)) if f.endswith(".delta")]
 
 
 def find(secs, name):
@@ -150,6 +178,10 @@ def main(argv):
 
     cmd, rest = args[0], args[1:]
 
+    for pattern in os.environ.get("UCI_FAIL", "").split(";"):
+        if pattern and " ".join(args).startswith(pattern):
+            die("injected failure")
+
     if cmd == "get":
         c, s, o = split_ref(rest[0])
         sec = find(need(c), s)
@@ -183,7 +215,8 @@ def main(argv):
                 sec.opts[o] = val
                 changed = True
         if changed:
-            save(c, secs)
+            where = c + "." + (sec.name if sec else s) + ("." + o if o else "")
+            save(c, secs, where + "=" + q(val))
 
     elif cmd == "add_list":
         ref, _, val = rest[0].partition("=")
@@ -200,7 +233,7 @@ def main(argv):
         if val not in cur:
             cur.append(val)
             sec.opts[o] = cur
-            save(c, secs)
+            save(c, secs, "%s.%s.%s+=%s" % (c, sec.name, o, q(val)))
 
     elif cmd == "del_list":
         ref, _, val = rest[0].partition("=")
@@ -216,7 +249,7 @@ def main(argv):
                 sec.opts[o] = cur
             else:
                 del sec.opts[o]
-            save(c, secs)
+            save(c, secs, "%s.%s.%s-=%s" % (c, sec.name, o, q(val)))
 
     elif cmd == "delete":
         c, s, o = split_ref(rest[0])
@@ -230,14 +263,14 @@ def main(argv):
             if o not in sec.opts:
                 die("Entry not found")
             del sec.opts[o]
-        save(c, secs)
+        save(c, secs, "-" + c + "." + sec.name + ("." + o if o else ""))
 
     elif cmd == "add":
         c, typ = rest[0], rest[1]
         secs = need(c)
         name = "cfg%06x" % (len(secs) + 1)
         secs.append(Sec(name, typ, anon=True))
-        save(c, secs)
+        save(c, secs, "+%s.%s=%s" % (c, name, q(typ)))
         print(name)
 
     elif cmd == "show":
@@ -254,21 +287,16 @@ def main(argv):
         sys.stdout.write(dump(rest[0], need(rest[0])))
 
     elif cmd == "changes":
-        names = rest or [f[:-6] for f in sorted(os.listdir(STAGE)) if f.endswith(".dirty")] if os.path.isdir(STAGE) else rest
-        for c in names:
-            if os.path.exists(staged_path(c) + ".dirty"):
-                print("%s.changed" % c)
+        for c in (rest or staged_configs()):
+            for line in delta(c):
+                print(line)
 
     elif cmd == "revert":
         # revert CONFIG | CONFIG.SECTION | CONFIG.SECTION.OPTION : drop staged changes there.
         ref = rest[0]
         if "." not in ref:
-            c = ref
-            for f in (staged_path(c), staged_path(c) + ".dirty"):
-                if os.path.exists(f):
-                    os.remove(f)
+            unstage(ref)
         else:
-            import copy
             c, sname, o = split_ref(ref)
             cpath = os.path.join(CONF, c)
             committed = parse(cpath) if os.path.exists(cpath) else []
@@ -288,23 +316,21 @@ def main(argv):
                         sec.opts[o] = copy.deepcopy(csec.opts[o])
                     else:
                         sec.opts.pop(o, None)
-            if dump(c, secs) == dump(c, committed):
-                for f in (staged_path(c), staged_path(c) + ".dirty"):
-                    if os.path.exists(f):
-                        os.remove(f)
-            else:
+            hit = re.compile(r"^[-+^@]?" + re.escape(ref) + r"($|[.=+-])")
+            left = [line for line in delta(c) if not hit.match(line)]
+            if left:
                 save(c, secs)
+                set_delta(c, left)
+            else:
+                unstage(c)
 
     elif cmd == "commit":
-        names = rest or ([f[:-6] for f in sorted(os.listdir(STAGE)) if f.endswith(".dirty")] if os.path.isdir(STAGE) else [])
-        for c in names:
+        for c in (rest or staged_configs()):
             sp = staged_path(c)
             if os.path.exists(sp):
                 with open(sp, encoding="utf-8") as src, open(os.path.join(CONF, c), "w", encoding="utf-8", newline="\n") as dst:
                     dst.write(src.read())
-                os.remove(sp)
-            if os.path.exists(sp + ".dirty"):
-                os.remove(sp + ".dirty")
+            unstage(c)
 
     else:
         die("Invalid command: %s" % cmd, 255)

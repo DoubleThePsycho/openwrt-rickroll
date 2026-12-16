@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rickroll
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_LICENSE:=Unlicense
 PKG_MAINTAINER:=DoubleThePsycho <27337177+DoubleThePsycho@users.noreply.github.com>
@@ -13,7 +13,7 @@ define Package/rickroll
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Rickroll captive-portal Wi-Fi decoy
-  DEPENDS:=+uhttpd +uhttpd-mod-ucode +ucode +ucode-mod-fs
+  DEPENDS:=+uhttpd +uhttpd-mod-ucode +ucode +ucode-mod-fs +jsonfilter
   PKGARCH:=all
 endef
 
@@ -74,7 +74,16 @@ endef
 define Package/rickroll/prerm
 #!/bin/sh
 if [ -z "$${IPKG_INSTROOT}" ]; then
-	/usr/libexec/rickroll/apply remove
+	if ! /usr/libexec/rickroll/apply remove; then
+		# apk deletes the package files even though this script fails, so keep
+		# what is needed to finish the teardown later.
+		mkdir -p /etc/rickroll/teardown &&
+			cp /usr/libexec/rickroll/apply /usr/libexec/rickroll/lock.sh /etc/rickroll/teardown/
+		echo "rickroll: TEARDOWN FAILED: the decoy network is (partly) still configured." >&2
+		echo "rickroll: see 'logread -e rickroll', fix the cause, then run:" >&2
+		echo "rickroll:     sh /etc/rickroll/teardown/apply remove" >&2
+		exit 1
+	fi
 	/etc/init.d/rickroll disable
 fi
 exit 0

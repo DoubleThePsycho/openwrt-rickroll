@@ -2,6 +2,8 @@
 # Test stub for /etc/init.d/<service>. Copied once per service name.
 svc="$(basename "$0")"
 echo "initd $svc $*" >> "$STUB_ROOT/calls.log"
+# STUB_FAIL_INITD="firewall cron" makes those services' commands fail.
+case " ${STUB_FAIL_INITD:-} " in *" $svc "*) exit 1 ;; esac
 case "$svc:$1" in
 opennds:start | opennds:restart)
 	mkdir -p "$STUB_ROOT/run"

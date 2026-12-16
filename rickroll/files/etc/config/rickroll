@@ -8,7 +8,7 @@ config rickroll 'main'
 	option ssid_count '3'
 	# Minutes between SSID rotations, 0 = never rotate.
 	option rotate_interval '15'
-	# Path to your MP4 (not bundled with the package). Set it in LuCI, or e.g.:
+	# Path to your MP4 or WebM video (not bundled with the package). Set it in LuCI, or e.g.:
 	#   option media_path '/etc/luci-uploads/video.mp4'
 
 	# === Advanced: config file only, defaults are fine for most people ===

@@ -6,6 +6,7 @@
 #           configuration is checked first; if anything is wrong nothing is changed.
 #   remove  tear everything down (used when disabling and on uninstall)
 #   force   re-apply even if /etc/config/rickroll is unchanged
+# Exit status 0 only if the system really is in the requested state.
 #
 # How the decoy works (no captive-portal daemon needed):
 #   * dnsmasq hands out DHCP leases and answers normal DNS on br-rickroll.
@@ -17,19 +18,33 @@
 #     offers its sign-in page.
 #
 # Safety rules:
-#  * Only sections named rickroll* are ever touched.
-#  * A section that already exists but is not ours (no rickroll_managed marker;
-#    firewall sections are recognised by their name) is never overwritten:
-#    apply aborts with a log message instead.
-#  * Nothing is reloaded unless something actually changed.
-#  * All settings (addresses, DHCP pool, intervals, video file) are validated
-#    before the first uci change; a refused run leaves the working setup alone.
+#  * Only sections that are ours are ever changed: rickroll* sections carrying
+#    our rickroll_managed marker. Firewall sections cannot carry a marker (fw4
+#    complains about unknown options), so they count as ours only if another of
+#    our sections does carry one AND their type, name and source are exactly what
+#    we write. Anything else with one of our names makes apply refuse.
+#  * Uncommitted uci changes made by someone else are never committed, reverted
+#    or activated: apply refuses while there are any.
+#  * Nothing is reloaded unless something actually changed. A run is recorded as
+#    applied only if every change, commit and reload succeeded; otherwise the next
+#    run does it all again.
+#  * All settings (addresses, DHCP pool, ports, intervals, video file) are
+#    validated before the first uci change; a refused run leaves the working
+#    setup alone.
 #  * One operation at a time: apply, remove and rotate share a lock.
 
 STATE=/tmp/rickroll
 WWW=$STATE/www
 SIG=/etc/rickroll/applied.sig
-LIBEXEC=/usr/libexec/rickroll
+PENDING=$STATE/reload_pending
+PROBLEM=$STATE/problem
+UPLOADS=/etc/luci-uploads
+VIDEO_RECORD=/etc/rickroll/media.applied
+TEARDOWN_COPY=/etc/rickroll/teardown
+PACKAGES="network wireless dhcp firewall uhttpd" # also the order of reloads
+# Next to this script: the package's directory, or the copy that a failed
+# uninstall leaves in /etc/rickroll/teardown (see the Makefile's prerm).
+LIBEXEC="$(dirname "$0")"
 TEMPLATE=/usr/share/rickroll/portal.html
 MEDIA_HANDLER=/usr/share/rickroll/media.uc
 CRON_FILE=/etc/crontabs/root
@@ -39,7 +54,13 @@ SECTIONS="network.rickroll network.rickroll_dev dhcp.rickroll
 	firewall.rickroll_zone firewall.rickroll_dhcp firewall.rickroll_dns
 	firewall.rickroll_portal firewall.rickroll_http uhttpd.rickroll"
 
-log() { logger -t rickroll "$*"; }
+# Refusals and failures are also kept for the LuCI status panel.
+log() {
+	logger -t rickroll "$*"
+	case "$*" in
+	'refusing '* | 'failed'*) mkdir -p "$STATE" 2> /dev/null && printf '%s\n' "$*" >> "$PROBLEM" ;;
+	esac
+}
 
 get() {
 	local v
@@ -47,22 +68,55 @@ get() {
 	[ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
 }
 
+# Is any section that can carry our marker really ours? Looked up once, before
+# anything is deleted.
+find_marker() {
+	local s
+	MARKED=0
+	for s in network.rickroll network.rickroll_dev dhcp.rickroll uhttpd.rickroll; do
+		[ "$(uci -q get "$s.rickroll_managed")" = 1 ] && MARKED=1
+	done
+}
+
+# A firewall section is ours if it is exactly what this package writes.
+firewall_ours() {
+	local type name
+	[ "$MARKED" = 1 ] || return 1
+	case "$1" in
+	firewall.rickroll_zone) type=zone name=rickroll ;;
+	firewall.rickroll_dhcp) type=rule name=Rickroll-DHCP ;;
+	firewall.rickroll_dns) type=rule name=Rickroll-DNS ;;
+	firewall.rickroll_portal) type=rule name=Rickroll-Portal ;; # no longer created
+	firewall.rickroll_http) type=redirect name=Rickroll-HTTP ;;
+	*) return 1 ;;
+	esac
+	[ "$(uci -q get "$1")" = "$type" ] && [ "$(uci -q get "$1.name")" = "$name" ] || return 1
+	[ "$type" = zone ] || [ "$(uci -q get "$1.src")" = rickroll ]
+}
+
 # owned CONFIG.SECTION -> 0 if absent or created by us.
 owned() {
 	uci -q get "$1" > /dev/null || return 0
 	case "$1" in
-	firewall.*)
-		case "$(uci -q get "$1.name")" in
-		[Rr]ickroll*) return 0 ;;
-		esac
-		return 1
-		;;
+	firewall.*) firewall_ours "$1" ;;
 	*) [ "$(uci -q get "$1.rickroll_managed")" = 1 ] ;;
 	esac
 }
 
 managed_wifi() {
 	uci -q show wireless | sed -n 's/^wireless\.\(rickroll_ap[0-9]*\)=wifi-iface$/\1/p'
+}
+
+# Is there anything of ours in the system configuration to remove?
+have_managed() {
+	local s
+	for s in $SECTIONS; do
+		uci -q get "$s" > /dev/null && owned "$s" && return 0
+	done
+	for s in $(managed_wifi); do
+		owned "wireless.$s" && return 0
+	done
+	return 1
 }
 
 # --- safety checks ------------------------------------------------------
@@ -147,6 +201,45 @@ other_hosts() {
 		uci -q get "network.$s.gateway"
 		uci -q get "network.$s.dns"
 	done | tr ' ' '\n' | sed '/^$/d'
+}
+
+# Is process PID our portal web server?
+our_server() {
+	case "$1" in '' | *[!0-9]*) return 1 ;; esac
+	tr '\0' '\n' < "/proc/$1/cmdline" 2> /dev/null | grep -qxF "$WWW"
+}
+
+# port_taken PORT IP -> 0 if something other than our own web server has, or is
+# configured to take, that TCP port on the decoy address. Guests' web requests are
+# redirected to the port, so they would reach that service instead of the portal.
+port_taken() {
+	local port="$1" ip="$2" addr proc ours s v
+	ours="$(uci -q get uhttpd.rickroll.listen_http)"
+	while read -r addr proc; do
+		case "$addr" in
+		0.0.0.0 | ::) return 0 ;;
+		"$ip")
+			# Ours if configured so, or if the process serves our web root (it
+			# can outlive its config when a reload failed). We never listen on
+			# every address, so the case above needs no such exception.
+			[ "$ours" = "$ip:$port" ] || our_server "${proc%%/*}" || return 0
+			;;
+		esac
+	done << EOF
+$({ netstat -ltnp || netstat -ltn; } 2> /dev/null | awk -v p="$port" '$6 == "LISTEN" { a = $4; if (sub(":" p "$", "", a)) print a, $7 }')
+EOF
+	for s in $(uci -q show uhttpd | sed -n 's/^uhttpd\.\([^.=]*\)=uhttpd$/\1/p'); do
+		[ "$s" = rickroll ] && continue
+		for v in $(uci -q get "uhttpd.$s.listen_http") $(uci -q get "uhttpd.$s.listen_https"); do
+			case "$v" in
+			"$port" | "0.0.0.0:$port" | "[::]:$port" | "$ip:$port") return 0 ;;
+			esac
+		done
+	done
+	for v in $(uci -q show dropbear | sed -n "s/^dropbear\.[^.]*\.Port='\{0,1\}\([0-9]*\)'\{0,1\}$/\1/p"); do
+		[ "$v" = "$port" ] && return 0
+	done
+	return 1
 }
 
 # The decoy network: its address, DHCP pool, ports, intervals, video.
@@ -246,7 +339,13 @@ EOF
 	v="$(get portal_port 2080)"
 	case "$v" in
 	'' | *[!0-9]* | ?????? | 0*) log "refusing to apply: portal_port must be a number from 1024 to 65535"; bad=1 ;;
-	*) { [ "$v" -ge 1024 ] && [ "$v" -le 65535 ]; } || { log "refusing to apply: portal_port must be a number from 1024 to 65535"; bad=1; } ;;
+	*)
+		if [ "$v" -lt 1024 ] || [ "$v" -gt 65535 ]; then
+			log "refusing to apply: portal_port must be a number from 1024 to 65535"; bad=1
+		elif [ -n "$n" ] && port_taken "$v" "$ip"; then
+			log "refusing to apply: portal_port $v is used by another service on the router; choose a free port"
+			bad=1
+		fi ;;
 	esac
 
 	case "$(get ssid_order random)" in
@@ -338,6 +437,91 @@ conflicts() {
 	return "$bad"
 }
 
+# --- changing uci -------------------------------------------------------
+
+# A uci write that must succeed.
+u() {
+	uci "$@" || {
+		log "failed: uci $*"
+		UCI_FAILED=1
+	}
+}
+
+# Refuse rather than commit or activate someone else's half-finished edit.
+no_foreign_changes() {
+	local c bad=0
+	for c in $PACKAGES; do
+		[ -z "$(foreign_changes "$c")" ] || {
+			log "refusing to apply: /etc/config/$c has uncommitted changes that rickroll did not make; commit them (uci commit $c) or discard them (uci revert $c), then try again"
+			bad=1
+		}
+	done
+	return "$bad"
+}
+
+# Drop what a failed run had staged.
+discard() {
+	local c
+	for c in $PACKAGES; do
+		[ -n "$(foreign_changes "$c")" ] || uci -q revert "$c"
+	done
+}
+
+# Services still to be reloaded are listed in $PENDING until their reload has
+# succeeded, so a failed one is retried by the next run.
+need_reload() {
+	mkdir -p "$STATE" || return 1
+	grep -qx "$1" "$PENDING" 2> /dev/null || echo "$1" >> "$PENDING"
+}
+
+# commit_changes PACKAGE... -> commits them in the given order, stops at the
+# first problem.
+commit_changes() {
+	local c changed=""
+	for c in "$@"; do
+		[ -n "$(uci -q changes "$c")" ] || continue
+		[ -z "$(foreign_changes "$c")" ] ||
+			{ log "refusing to apply: /etc/config/$c gained uncommitted changes that rickroll did not make"; return 1; }
+		need_reload "$c" || return 1
+		uci -q commit "$c" || { log "failed to save /etc/config/$c"; return 1; }
+		changed="$changed $c"
+	done
+	[ -z "$changed" ] || log "applied changes to:$changed"
+	return 0
+}
+
+reload_one() {
+	case "$1" in
+	network) /etc/init.d/network reload ;;
+	wireless) wifi reload ;;
+	dhcp)
+		/etc/init.d/dnsmasq reload || return 1
+		# best effort: odhcpd is often not running on IPv4-only setups
+		/etc/init.d/odhcpd reload > /dev/null 2>&1
+		return 0
+		;;
+	firewall) /etc/init.d/firewall reload ;;
+	uhttpd) /etc/init.d/uhttpd reload ;;
+	cron) /etc/init.d/cron restart > /dev/null 2>&1 ;;
+	esac
+}
+
+reload_pending() {
+	local c rc=0
+	[ -f "$PENDING" ] || return 0
+	for c in $PACKAGES cron; do
+		grep -qx "$c" "$PENDING" || continue
+		# 9>&-: whatever a reload starts must not inherit our lock.
+		if reload_one "$c" 9>&-; then
+			sed -i "/^$c\$/d" "$PENDING"
+		else
+			log "failed to reload $c"
+			rc=1
+		fi
+	done
+	return "$rc"
+}
+
 # --- removal ------------------------------------------------------------
 
 remove_uci() {
@@ -345,23 +529,25 @@ remove_uci() {
 	# The main dnsmasq section is shared with the LAN, and a hand-built setup may
 	# have its own entries in it. Only take out what this package put there, which
 	# is recorded by our own (marked) dhcp section.
-	if [ "$(uci -q get dhcp.rickroll.rickroll_managed)" = 1 ]; then
+	if [ "$(uci -q get dhcp.rickroll.rickroll_managed)" = 1 ] && uci -q get 'dhcp.@dnsmasq[0]' > /dev/null; then
 		entry="$(uci -q get dhcp.rickroll.rickroll_address)"
-		[ -n "$entry" ] && uci -q del_list "dhcp.@dnsmasq[0].address=$entry"
-		uci -q del_list 'dhcp.@dnsmasq[0].interface=rickroll'
+		[ -n "$entry" ] && RICKROLL_ADDRS="$RICKROLL_ADDRS $entry" && u -q del_list "dhcp.@dnsmasq[0].address=$entry"
+		u -q del_list 'dhcp.@dnsmasq[0].interface=rickroll'
 	fi
 	for s in $(managed_wifi); do
-		owned "wireless.$s" && uci -q delete "wireless.$s"
+		owned "wireless.$s" && u -q delete "wireless.$s"
 	done
 	for s in $SECTIONS; do
-		owned "$s" && uci -q delete "$s"
+		uci -q get "$s" > /dev/null && owned "$s" && u -q delete "$s"
 	done
 }
 
 cron_update() {
 	local mins hrs expr new
 	mins="$(get rotate_interval 15)"
-	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
+	# Disabled and nothing of ours in there: leave the crontab alone.
+	[ "$ENABLED" = 1 ] || grep -qF "$CRON_TAG" "$CRON_FILE" 2> /dev/null || return 0
+	[ -f "$CRON_FILE" ] || : > "$CRON_FILE" || { log "failed to create $CRON_FILE"; return 1; }
 	mkdir -p "$STATE"
 	new="$STATE/crontab.new"
 	grep -vF "$CRON_TAG" "$CRON_FILE" > "$new"
@@ -375,12 +561,12 @@ cron_update() {
 		else
 			expr="*/$mins * * * *"
 		fi
-		echo "$expr $LIBEXEC/rotate $CRON_TAG" >> "$new"
+		echo "$expr $LIBEXEC/rotate $CRON_TAG" >> "$new" || { log "failed to build the new crontab"; return 1; }
 	fi
 
 	if ! cmp -s "$new" "$CRON_FILE"; then
-		cat "$new" > "$CRON_FILE"
-		/etc/init.d/cron restart > /dev/null 2>&1
+		need_reload cron || return 1
+		cat "$new" > "$CRON_FILE" || { log "failed to write $CRON_FILE"; return 1; }
 	fi
 	rm -f "$new"
 }
@@ -399,154 +585,152 @@ apply_uci() {
 	host="$(get portal_hostname "")"
 
 	remove_uci
-	# Names are committed by this run, so what is "on air" is what is committed.
-	rm -f "$STATE/running"
 
 	# network
-	uci set network.rickroll_dev=device
-	uci set network.rickroll_dev.type=bridge
-	uci set network.rickroll_dev.name=br-rickroll
-	uci set network.rickroll_dev.bridge_empty=1
-	uci set network.rickroll_dev.rickroll_managed=1
-	uci set network.rickroll=interface
-	uci set network.rickroll.proto=static
-	uci set network.rickroll.device=br-rickroll
-	uci set network.rickroll.ipaddr="$ip/24"
-	uci set network.rickroll.rickroll_managed=1
+	u set network.rickroll_dev=device
+	u set network.rickroll_dev.type=bridge
+	u set network.rickroll_dev.name=br-rickroll
+	u set network.rickroll_dev.bridge_empty=1
+	u set network.rickroll_dev.rickroll_managed=1
+	u set network.rickroll=interface
+	u set network.rickroll.proto=static
+	u set network.rickroll.device=br-rickroll
+	u set network.rickroll.ipaddr="$ip/24"
+	u set network.rickroll.rickroll_managed=1
 
 	# wireless (SSIDs are filled in by rotate)
 	i=1
 	while [ "$i" -le "$count" ]; do
 		s="wireless.rickroll_ap$i"
-		uci set "$s=wifi-iface"
-		uci set "$s.device=$radio"
-		uci set "$s.mode=ap"
-		uci set "$s.network=rickroll"
-		uci set "$s.encryption=none"
-		uci set "$s.isolate=$isolate"
+		u set "$s=wifi-iface"
+		u set "$s.device=$radio"
+		u set "$s.mode=ap"
+		u set "$s.network=rickroll"
+		u set "$s.encryption=none"
+		u set "$s.isolate=$isolate"
 		# ap_isolate (above) only separates clients inside one SSID. This makes
 		# netifd set the bridge port's "isolated" flag too, so clients on different
 		# decoy SSIDs sharing the bridge cannot reach each other either.
-		uci set "$s.bridge_isolate=$isolate"
-		uci set "$s.ssid=Free WiFi"
-		[ "$maxc" -gt 0 ] 2> /dev/null && uci set "$s.maxassoc=$maxc"
-		uci set "$s.rickroll_managed=1"
+		u set "$s.bridge_isolate=$isolate"
+		u set "$s.ssid=Free WiFi"
+		[ "$maxc" -gt 0 ] 2> /dev/null && u set "$s.maxassoc=$maxc"
+		u set "$s.rickroll_managed=1"
 		i=$((i + 1))
 	done
-	"$LIBEXEC/rotate" stage
+	"$LIBEXEC/rotate" stage || { log "failed to choose the network names"; UCI_FAILED=1; }
 
 	# dhcp / dns (normal DNS: nothing is faked, the redirect below does the work)
-	uci set dhcp.rickroll=dhcp
-	uci set dhcp.rickroll.interface=rickroll
-	uci set dhcp.rickroll.start="$(get dhcp_start 100)"
-	uci set dhcp.rickroll.limit="$(get dhcp_limit 100)"
-	uci set dhcp.rickroll.leasetime="$(get leasetime 1h)"
-	uci set dhcp.rickroll.rickroll_managed=1
+	u set dhcp.rickroll=dhcp
+	u set dhcp.rickroll.interface=rickroll
+	u set dhcp.rickroll.start="$(get dhcp_start 100)"
+	u set dhcp.rickroll.limit="$(get dhcp_limit 100)"
+	u set dhcp.rickroll.leasetime="$(get leasetime 1h)"
+	u set dhcp.rickroll.rickroll_managed=1
 	[ "$(get advertise_portal 1)" = 1 ] &&
-		uci add_list dhcp.rickroll.dhcp_option_force="114,http://${host:-$ip}/"
+		u add_list dhcp.rickroll.dhcp_option_force="114,http://${host:-$ip}/"
 	# Only needed if dnsmasq is restricted to an explicit interface list.
 	[ -n "$(uci -q get 'dhcp.@dnsmasq[0].interface')" ] &&
-		uci add_list 'dhcp.@dnsmasq[0].interface=rickroll'
+		u add_list 'dhcp.@dnsmasq[0].interface=rickroll'
 	# Optional friendly name for the portal. dnsmasq overrides are global, so the
 	# name also resolves on the LAN; it is recorded so only this entry is removed.
 	if [ -n "$host" ]; then
-		uci add_list "dhcp.@dnsmasq[0].address=/$host/$ip"
-		uci set dhcp.rickroll.rickroll_address="/$host/$ip"
+		RICKROLL_ADDRS="$RICKROLL_ADDRS /$host/$ip"
+		u add_list "dhcp.@dnsmasq[0].address=/$host/$ip"
+		u set dhcp.rickroll.rickroll_address="/$host/$ip"
 	fi
 
 	# firewall: a locked-down zone plus the few things decoy clients may do
-	uci set firewall.rickroll_zone=zone
-	uci set firewall.rickroll_zone.name=rickroll
-	uci set firewall.rickroll_zone.input=REJECT
-	uci set firewall.rickroll_zone.output=ACCEPT
-	uci set firewall.rickroll_zone.forward=REJECT
-	uci add_list firewall.rickroll_zone.network=rickroll
+	u set firewall.rickroll_zone=zone
+	u set firewall.rickroll_zone.name=rickroll
+	u set firewall.rickroll_zone.input=REJECT
+	u set firewall.rickroll_zone.output=ACCEPT
+	u set firewall.rickroll_zone.forward=REJECT
+	u add_list firewall.rickroll_zone.network=rickroll
 
-	uci set firewall.rickroll_dhcp=rule
-	uci set firewall.rickroll_dhcp.name=Rickroll-DHCP
-	uci set firewall.rickroll_dhcp.src=rickroll
-	uci set firewall.rickroll_dhcp.proto=udp
-	uci set firewall.rickroll_dhcp.dest_port=67
-	uci set firewall.rickroll_dhcp.family=ipv4
-	uci set firewall.rickroll_dhcp.target=ACCEPT
+	u set firewall.rickroll_dhcp=rule
+	u set firewall.rickroll_dhcp.name=Rickroll-DHCP
+	u set firewall.rickroll_dhcp.src=rickroll
+	u set firewall.rickroll_dhcp.proto=udp
+	u set firewall.rickroll_dhcp.dest_port=67
+	u set firewall.rickroll_dhcp.family=ipv4
+	u set firewall.rickroll_dhcp.target=ACCEPT
 
-	uci set firewall.rickroll_dns=rule
-	uci set firewall.rickroll_dns.name=Rickroll-DNS
-	uci set firewall.rickroll_dns.src=rickroll
-	uci add_list firewall.rickroll_dns.proto=tcp
-	uci add_list firewall.rickroll_dns.proto=udp
-	uci set firewall.rickroll_dns.dest_port=53
-	uci set firewall.rickroll_dns.target=ACCEPT
+	u set firewall.rickroll_dns=rule
+	u set firewall.rickroll_dns.name=Rickroll-DNS
+	u set firewall.rickroll_dns.src=rickroll
+	u add_list firewall.rickroll_dns.proto=tcp
+	u add_list firewall.rickroll_dns.proto=udp
+	u set firewall.rickroll_dns.dest_port=53
+	u set firewall.rickroll_dns.target=ACCEPT
 
-	uci set firewall.rickroll_portal=rule
-	uci set firewall.rickroll_portal.name=Rickroll-Portal
-	uci set firewall.rickroll_portal.src=rickroll
-	uci set firewall.rickroll_portal.proto=tcp
-	uci set firewall.rickroll_portal.dest_port="$port"
-	uci set firewall.rickroll_portal.family=ipv4
-	uci set firewall.rickroll_portal.target=ACCEPT
-
+	# There is deliberately no rule opening the portal port: fw4 accepts the
+	# connections it redirects (below) by itself, and nothing else on the router
+	# should be reachable from the decoy network because of us.
 	# Every tcp/80 connection from the decoy zone, to any address, lands on the
 	# portal's own web server (no dest_ip: redirect to the router itself).
-	uci set firewall.rickroll_http=redirect
-	uci set firewall.rickroll_http.name=Rickroll-HTTP
-	uci set firewall.rickroll_http.src=rickroll
-	uci set firewall.rickroll_http.proto=tcp
-	uci set firewall.rickroll_http.src_dport=80
-	uci set firewall.rickroll_http.dest_port="$port"
-	uci set firewall.rickroll_http.family=ipv4
-	uci set firewall.rickroll_http.target=DNAT
+	u set firewall.rickroll_http=redirect
+	u set firewall.rickroll_http.name=Rickroll-HTTP
+	u set firewall.rickroll_http.src=rickroll
+	u set firewall.rickroll_http.proto=tcp
+	u set firewall.rickroll_http.src_dport=80
+	u set firewall.rickroll_http.dest_port="$port"
+	u set firewall.rickroll_http.family=ipv4
+	u set firewall.rickroll_http.target=DNAT
 
 	# web server: portal page at /, redirect-to-portal for every other URL
-	uci set uhttpd.rickroll=uhttpd
-	uci add_list uhttpd.rickroll.listen_http="$ip:$port"
-	uci set uhttpd.rickroll.home="$WWW"
-	uci set uhttpd.rickroll.index_page=index.html
-	uci set uhttpd.rickroll.cgi_prefix=/cgi-bin
-	uci set uhttpd.rickroll.error_page=/cgi-bin/portal
+	u set uhttpd.rickroll=uhttpd
+	u add_list uhttpd.rickroll.listen_http="$ip:$port"
+	u set uhttpd.rickroll.home="$WWW"
+	u set uhttpd.rickroll.index_page=index.html
+	u set uhttpd.rickroll.cgi_prefix=/cgi-bin
+	u set uhttpd.rickroll.error_page=/cgi-bin/portal
 	# The video is streamed by a ucode handler that understands byte ranges
 	# (uhttpd's own file handler does not, and iOS Safari needs them).
-	uci add_list uhttpd.rickroll.ucode_prefix="/video=$MEDIA_HANDLER"
-	uci set uhttpd.rickroll.max_requests=6
-	uci set uhttpd.rickroll.script_timeout=600
-	uci set uhttpd.rickroll.rfc1918_filter=0
-	uci set uhttpd.rickroll.rickroll_managed=1
-}
-
-commit_reload() {
-	local c changed=""
-	for c in network wireless dhcp firewall uhttpd; do
-		if [ -n "$(uci -q changes "$c")" ]; then
-			uci -q commit "$c"
-			changed="$changed $c"
-		fi
-	done
-	[ -n "$changed" ] || return 0
-	log "applied changes to:$changed"
-
-	for c in $changed; do
-		case "$c" in
-		network) /etc/init.d/network reload ;;
-		wireless) wifi reload ;;
-		dhcp)
-			/etc/init.d/dnsmasq reload
-			/etc/init.d/odhcpd reload > /dev/null 2>&1
-			;;
-		firewall) /etc/init.d/firewall reload ;;
-		uhttpd) /etc/init.d/uhttpd reload ;;
-		esac
-	done
+	u add_list uhttpd.rickroll.ucode_prefix="/video=$MEDIA_HANDLER"
+	u set uhttpd.rickroll.max_requests=6
+	u set uhttpd.rickroll.script_timeout=600
+	u set uhttpd.rickroll.rfc1918_filter=0
+	u set uhttpd.rickroll.rickroll_managed=1
 }
 
 render_portal() {
-	mkdir -p "$STATE"
+	local rc
+	mkdir -p "$STATE" || return 1
 	"$LIBEXEC/render" "$WWW" "$TEMPLATE" \
 		"$(get portal_title 'Free Wi-Fi')" \
 		"$(get portal_text 'Your connection requires verification.')" \
 		"$(get portal_button 'Continue to Internet')" \
 		"$(get media_path "")" \
-		"$(get portal_hostname "$(get ipaddr 192.168.253.1)")" 2> /dev/null ||
-		log "no usable video file (media_path='$(get media_path "")'); the portal page will show an error instead of video"
+		"$(get portal_hostname "$(get ipaddr 192.168.253.1)")" 2> /dev/null
+	rc=$?
+	case "$rc" in
+	0) ;;
+	2 | 3) log "no usable video file (media_path='$(get media_path "")'); the portal page will show an error instead of video" ;;
+	*) log "failed to write the portal page"; return 1 ;;
+	esac
+}
+
+# Uploads get a new name each time (see the LuCI page), so a replacement never
+# overwrites the video in use. Keep the current one and the one before it (in
+# case the change is rolled back); delete older uploads. An upload newer than the
+# current video may be waiting to be saved, so it stays.
+prune_uploads() {
+	local cur last prev f
+	cur="$(get media_path "")"
+	case "$cur" in
+	"$UPLOADS"/*) ;;
+	*) return 0 ;;
+	esac
+	[ -f "$cur" ] || return 0
+	last="$(sed -n 1p "$VIDEO_RECORD" 2> /dev/null)"
+	prev="$(sed -n 2p "$VIDEO_RECORD" 2> /dev/null)"
+	if [ "$last" != "$cur" ]; then
+		prev="$last"
+		printf '%s\n%s\n' "$cur" "$prev" > "$VIDEO_RECORD" || return 0
+	fi
+	for f in "$UPLOADS"/rickroll-upload-* "$UPLOADS"/rickroll.mp4; do
+		[ -f "$f" ] && [ "$f" != "$cur" ] && [ "$f" != "$prev" ] && [ "$cur" -nt "$f" ] && rm -f "$f"
+	done
 	return 0
 }
 
@@ -557,11 +741,62 @@ signature() {
 	} | md5sum | cut -d' ' -f1
 }
 
+do_remove() {
+	ENABLED=0
+	UCI_FAILED=0
+	# Also before retrying a reload that failed earlier: a reload activates
+	# whatever is pending.
+	if have_managed || [ -s "$PENDING" ]; then
+		no_foreign_changes || return 1
+	fi
+	if have_managed; then
+		rm -f "$SIG"
+		remove_uci
+		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+		# network last: it carries the marker that identifies the rest as ours.
+		commit_changes wireless firewall uhttpd dhcp network || { discard; return 1; }
+	fi
+	cron_update || return 1
+	reload_pending || return 1
+	# Leave nothing behind in RAM either: web root, video record, visit counter.
+	rm -rf "$STATE" "$SIG" "$VIDEO_RECORD" "$TEARDOWN_COPY"
+}
+
+do_apply() {
+	local sig changing=1
+
+	conflicts || return 1
+	sig="$(signature)"
+	[ -z "$FORCE" ] && [ -f "$SIG" ] && [ "$(cat "$SIG")" = "$sig" ] &&
+		[ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && changing=0
+	[ "$changing" = 0 ] || no_foreign_changes || return 1
+
+	render_portal || { rm -f "$SIG"; return 1; }
+
+	if [ "$changing" = 1 ]; then
+		rm -f "$SIG" # not "applied" again until everything below has worked
+		UCI_FAILED=0
+		apply_uci
+		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+		# network first (it carries the marker), wireless last (SSIDs appear only
+		# once everything they rely on is saved).
+		commit_changes network firewall dhcp uhttpd wireless || { discard; return 1; }
+	fi
+	cron_update && reload_pending || { rm -f "$SIG"; return 1; }
+	if [ "$changing" = 1 ]; then
+		echo "$sig" > "$SIG" || { rm -f "$SIG"; log "failed to record the applied configuration"; return 1; }
+	fi
+	prune_uploads
+}
+
 # --- main ---------------------------------------------------------------
 
 MODE="${1:-apply}"
+FORCE=""
+RICKROLL_ADDRS="" # see foreign_changes in lock.sh
 case "$MODE" in
-apply | remove | force) ;;
+apply | remove) ;;
+force) MODE=apply FORCE=1 ;;
 *)
 	echo "usage: $0 [apply|remove|force]" >&2
 	exit 1
@@ -571,35 +806,23 @@ esac
 # Only one apply / remove / rotation at a time (see lock.sh).
 . "$LIBEXEC/lock.sh"
 take_lock || exit 1
+rm -f "$PROBLEM"
+find_marker
 
-ENABLED="$(get enabled 0)"
-[ "$MODE" = force ] && { rm -f "$SIG"; MODE=apply; }
-[ "$MODE" = apply ] && [ "$ENABLED" != 1 ] && MODE=remove
+if [ "$MODE" = apply ]; then
+	# An unreadable or nonsensical master switch must never read as "disabled":
+	# that would tear down a working setup.
+	[ "$(uci -q get rickroll.main)" = rickroll ] ||
+		{ log "refusing to apply: /etc/config/rickroll cannot be read or has no 'main' section"; exit 1; }
+	case "$(uci -q get rickroll.main.enabled)" in
+	1) ENABLED=1 ;;
+	0 | '') MODE=remove ;;
+	*) log "refusing to apply: enabled must be 0 or 1"; exit 1 ;;
+	esac
+fi
 
 case "$MODE" in
-remove)
-	ENABLED=0
-	remove_uci
-	commit_reload
-	cron_update
-	# Leave nothing behind in RAM either: web root, video record, visit counter,
-	# the names on air.
-	rm -rf "$STATE" "$SIG"
-	;;
-apply)
-	conflicts || exit 1
-	render_portal
-
-	sig="$(signature)"
-	if [ -f "$SIG" ] && [ "$(cat "$SIG")" = "$sig" ] && owned network.rickroll &&
-		[ -n "$(uci -q get network.rickroll)" ]; then
-		: # configuration already matches
-	else
-		apply_uci
-		commit_reload
-		echo "$sig" > "$SIG"
-	fi
-	cron_update
-	;;
+remove) do_remove || exit 1 ;;
+apply) do_apply || exit 1 ;;
 esac
 exit 0

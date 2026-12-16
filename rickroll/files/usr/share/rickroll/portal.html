@@ -58,9 +58,8 @@
         </div>
     </div>
 
-    <video id="rick" playsinline loop preload="auto">
-        <source src="video" type="video/mp4">
-    </video>
+    <!-- no source until the button is pressed: nothing is downloaded before that -->
+    <video id="rick" playsinline loop preload="none"></video>
 
     <script>
         const button = document.getElementById('continue');
@@ -72,11 +71,13 @@
             landing.style.display = 'flex';
             document.getElementById('text').textContent =
                 'Verification is temporarily unavailable. Please try again later.';
-        }, true);
+        });
 
         button.addEventListener('click', async () => {
             landing.style.display = 'none';
             video.style.display = 'block';
+            // MP4 or WebM: the server says which in Content-Type
+            video.src = 'video';
 
             try {
                 await video.play();
