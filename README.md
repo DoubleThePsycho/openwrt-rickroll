@@ -8,6 +8,18 @@ plays a video you supply.
 > [What has been tested](#what-has-been-tested) for exactly what that means, and
 > [Known limitations](#known-limitations) before you install it.
 
+## Supported platforms
+
+* **OpenWrt 25.12** (apk packages) with firewall4 (nftables). Only **25.12.5** has been tested.
+  24.10 and older use opkg: not built, packaged or tested.
+* **Any target.** Both packages are `noarch`. They have run on real hardware on one router only:
+  a Zyxel EX5700-T0 (Telenor variant), `mediatek/filogic`.
+* **A radio that can run several access points**, one per decoy network. Tested on 2.4 GHz only.
+* **Clients** tested: Android and Windows 11. iOS, iPadOS and macOS are untested.
+* **Dependencies**, installed by `apk`: `firewall4`, `uhttpd`, `uhttpd-mod-ucode`, `ucode`,
+  `ucode-mod-fs`, `jsonfilter`, and `luci-base` for the LuCI app. It also relies on the stock
+  dnsmasq for DHCP and DNS.
+
 ## What's in the repo
 
 | Path | What |
@@ -15,6 +27,7 @@ plays a video you supply.
 | `rickroll/` | Core package: init script, boot-time isolation guard, UCI config, apply/rotate/render/status scripts, DHCP hook, portal template, default name list |
 | `luci-app-rickroll/` | LuCI settings page (Services -> Rickroll) |
 | `tests/` | `run.sh`: stub-based test harness. `luci-view.test.js`, `portal.test.js`: LuCI and portal page logic under Node. `real-range.sh`: video handler test against a real uhttpd. `real-firewall.sh`: what a guest can reach, with a real fw4 ruleset |
+| `.github/workflows/ci.yml` | Tests, package build with checksums, draft releases |
 
 ## What has been tested
 
@@ -48,7 +61,8 @@ activation and removal work. They have been tested with:
 
 * the [stub test suite](#tests) and the Node tests;
 * the built packages in an OpenWrt 25.12.5 x86_64 container with real `uci`, `apk`, `procd`,
-  `rpcd`, `uhttpd` and BusyBox: install and upgrade, `apply`, `portal_hostname`, refusal with
+  `rpcd`, `uhttpd` and BusyBox: install and upgrade (also from the versions that ran on
+  hardware), `apply`, `portal_hostname`, refusal with
   other pending changes, reload failures, the lock, removal with a failing and a working
   teardown, and the permissions the LuCI page uses;
 * the real `fw4` ruleset in Linux network namespaces, for what a guest can reach.
@@ -87,6 +101,9 @@ page in a browser.
   start. (`fw4 reload` is one: it succeeds even when the ruleset does not load, so the package
   runs `fw4 check` first and inspects the loaded ruleset afterwards.)
 * **A failed teardown cannot stop `apk`.** See [Uninstalling](#uninstalling).
+* **A firmware upgrade drops the package but keeps its Wi-Fi settings.** Disable rickroll before
+  upgrading OpenWrt; see [Upgrading](#upgrading).
+* **The packages are unsigned** and are not in any OpenWrt feed.
 * **The portal port.** `apply` refuses a `portal_port` another service uses. A service installed
   later that listens on every address, and starts before the decoy interface is up, could take
   the port; guests' web requests would then reach that service. The next `apply` (every boot)
@@ -440,31 +457,66 @@ root; see the comment at its top.
 
 ## Installing
 
-The packages are not in any feed yet; install the two `.apk` files you built (see below):
+You need two files, `rickroll-<version>.apk` and `luci-app-rickroll-<version>.apk` (the LuCI page
+is optional). Download them together with `SHA256SUMS` from this repository's Releases page, if
+there is a release for the version you want, or [build them](#building). They are unsigned and
+not in any OpenWrt feed.
+
+On your computer, check the downloads and copy them to the router (`-O` because OpenWrt's SSH
+server has no SFTP):
+
+```sh
+sha256sum -c SHA256SUMS
+scp -O rickroll-*.apk luci-app-rickroll-*.apk root@192.168.1.1:/tmp/
+```
+
+Then on the router:
 
 ```sh
 apk update
 apk upgrade uhttpd uhttpd-mod-ubus     # keep these at the same version as the plugin below
+cd /tmp
 apk add --allow-untrusted ./rickroll-0.1.0-r5.apk ./luci-app-rickroll-0.1.0-r5.apk
+apk list -I uhttpd uhttpd-mod-ucode    # must show the same version for both
 ```
 
-`--allow-untrusted` is needed because the local packages are unsigned. The package depends on
-`uhttpd-mod-ucode` (video byte ranges). **apk does not enforce that `uhttpd` and
-`uhttpd-mod-ucode` are the same version, and a mismatch makes the video handler fail to load**
-("Unable to open ucode handler: Bad address"), so upgrade `uhttpd` first as above.
+**apk does not enforce that `uhttpd` and `uhttpd-mod-ucode` (the video handler) are the same
+version, and a mismatch makes the handler fail to load** ("Unable to open ucode handler: Bad
+address"), hence the upgrade first and the check afterwards.
 
-It installs disabled. Enable it in LuCI (Services -> Rickroll) or with
-`uci set rickroll.main.enabled=1; uci commit rickroll`. If `apply` refuses, `logread -e rickroll`
-says why.
+It installs disabled. Choose a video and enable it in LuCI (Services -> Rickroll), or set
+`media_path` and run `uci set rickroll.main.enabled=1; uci commit rickroll; /etc/init.d/rickroll reload`.
+If `apply` refuses, `logread -e rickroll` says why.
 
-Upgrading from an earlier build is the same `apk add`. The configuration is applied again once
-(the radio restarts), which also removes the portal-port firewall rule that earlier versions added.
+## Upgrading
+
+**A newer version of this package:** copy the new files to the router as above and `apk add` them
+the same way. Your settings and name list are kept (apk may put the new defaults next to them as
+`*.apk-new`, which you can delete). The configuration is applied again once: the decoy networks
+go off air and come back, and anything else on that radio drops for a moment.
+
+To go back to an older version, disable rickroll first, then install the older files. A direct
+downgrade does not run the newer version's removal steps.
+
+**OpenWrt itself (firmware upgrade):** disable rickroll first. An upgrade keeps `/etc/config`,
+your name list included, but not packages you installed yourself, so the new firmware would
+broadcast the open networks without this package's checks. Afterwards, install it again and
+enable it.
 
 ## Uninstalling
 
-`apk del luci-app-rickroll rickroll` removes everything the package created: the decoy
-networks, bridge, firewall zone and restriction file, web instance, DHCP entries, cron line and
-the files under `/tmp/rickroll`. It deliberately keeps what you put there:
+Disabling it removes everything it added to the router's configuration and leaves it installed:
+switch it off in LuCI, or run
+`uci set rickroll.main.enabled=0; uci commit rickroll; /etc/init.d/rickroll reload`. To remove the
+packages:
+
+```sh
+apk del luci-app-rickroll rickroll
+```
+
+That removes everything the package created: the decoy networks, bridge, firewall zone and
+restriction file, web instance, DHCP entries, cron line and the files under `/tmp/rickroll`. It
+deliberately keeps what you put there:
 
 * `/etc/config/rickroll` and `/etc/rickroll/names.txt`, if you changed them (apk keeps modified
   config files; unmodified defaults are removed). Reinstalling resumes where you were, so with
@@ -472,12 +524,15 @@ the files under `/tmp/rickroll`. It deliberately keeps what you put there:
 * Your video. The package never deletes it; it lives wherever `media_path` points
   (normally `/etc/luci-uploads/`).
 
+`apk` also removes dependencies that nothing else needs, which can include `uhttpd-mod-ucode`. A
+later reinstall fetches it from the feed again; check the version pairing as under
+[Installing](#installing).
+
 **If the teardown fails** (other uncommitted changes, a failed commit or reload, SSIDs that
-cannot be confirmed off air), the package's
-pre-removal script reports `TEARDOWN FAILED` and apk prints an `ERROR`, but **apk removes the
-package anyway and still exits 0**. The decoy is then still configured, so the script first copies
-what is needed to `/etc/rickroll/teardown`. Fix the cause (`logread -e rickroll`), then run
-`sh /etc/rickroll/teardown/apply remove`.
+cannot be confirmed off air), the package's pre-removal script reports `TEARDOWN FAILED` and apk
+prints an `ERROR`, but **apk removes the package anyway and still exits 0**. The decoy is then
+still configured, so the script first copies what is needed to `/etc/rickroll/teardown`. Fix the
+cause (`logread -e rickroll`), then run `sh /etc/rickroll/teardown/apply remove`.
 
 For a full purge afterwards: `rm -f /etc/config/rickroll /etc/rickroll/names.txt`, and delete
 the video yourself if you want it gone. (See also the note about empty firewall chains under
@@ -493,12 +548,20 @@ echo "src-link rickroll /path/to/openwrt-rickroll" >> feeds.conf
 make package/rickroll/compile package/luci-app-rickroll/compile
 ```
 
-Both packages are `noarch`, so any target's SDK produces the same files. Built and checked
+Both packages are `noarch`, so any target's SDK produces the same contents. Built and checked
 with the 25.12.5 `mediatek/filogic` SDK. Notes: the SDK may insist on `ncurses` (only needed for
 `menuconfig`); and if you copy the package directories into `package/` instead of using a
 `src-link` feed, the built package's `origin` field is `feeds/base/...` rather than an absolute
 path on your build machine. The Makefile installs the script files with the executable bit,
 and git stores it for the scripts that are run directly.
+
+### Automated builds and releases
+
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs the tests under bash and dash and builds
+both packages with the OpenWrt 25.12.5 SDK on every push to `master`; the run's `packages`
+artifact holds the two files and their `SHA256SUMS`. Pushing a tag `v<version>-r<release>` that
+matches both Makefiles (for example `v0.1.0-r5`) also creates a **draft** release with those
+files. Nothing is published until someone publishes the draft.
 
 ## Migrating from a hand-built setup
 
