@@ -1,0 +1,50 @@
+config rickroll 'main'
+	# === Shown in LuCI ===
+	# Master switch. While 0 the package manages nothing on the router.
+	option enabled '0'
+	# Radio (a wifi-device name from /etc/config/wireless).
+	option radio 'radio0'
+	# 1-8 simultaneous SSIDs; each one costs airtime.
+	option ssid_count '3'
+	# Minutes between SSID rotations, 0 = never rotate.
+	option rotate_interval '15'
+	# Path to your MP4 (not bundled with the package). Set it in LuCI, or e.g.:
+	#   option media_path '/etc/luci-uploads/video.mp4'
+
+	# === Advanced: config file only, defaults are fine for most people ===
+	# random | listed
+	option ssid_order 'random'
+	# Client isolation: clients cannot reach each other, neither within one
+	# SSID nor between the decoy SSIDs that share the bridge.
+	option isolate '1'
+	# 0 = SSID rotation lives in RAM only (no flash writes; after a reboot the
+	# names are the last ones saved by "apply" until the next rotation).
+	# 1 = every rotation is also committed to /etc/config/wireless (flash).
+	option rotate_persist '0'
+	# Per SSID, 0 = unlimited.
+	option max_clients '0'
+
+	# --- Isolated network ---
+	# Router address on the decoy /24.
+	option ipaddr '192.168.253.1'
+	option dhcp_start '100'
+	option dhcp_limit '100'
+	option leasetime '1h'
+	# DHCP option 114 (RFC 8910 captive portal URI), pointing at the router.
+	option advertise_portal '1'
+
+	# --- Portal page ---
+	option portal_title 'Free Wi-Fi'
+	option portal_text 'Your connection requires verification.'
+	option portal_button 'Continue to Internet'
+	option portal_port '2080'
+	# Optional friendly name for the portal, e.g. 'free.wifi'. Empty = use the
+	# router address. When set, dnsmasq (global, so it also resolves on the
+	# LAN) answers it with the router address and the portal redirects there.
+	# option portal_hostname 'free.wifi'
+
+	# --- Logging ---
+	# Log "a device connected" to syslog.
+	option log_visitors '1'
+	# Also log the device hostname (opt-in).
+	option log_hostnames '0'

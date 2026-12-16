@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stub: print whatever the test put in $STUB_ROOT/netstat.out.
+[ -f "$STUB_ROOT/netstat.out" ] && cat "$STUB_ROOT/netstat.out"
+exit 0

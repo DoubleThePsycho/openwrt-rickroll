@@ -1,0 +1,55 @@
+#!/bin/sh
+# Print a JSON status document for the LuCI status panel.
+
+. /usr/share/libubox/jshn.sh
+
+STATE=/tmp/rickroll
+
+get() {
+	local v
+	v="$(uci -q get "rickroll.main.$1")"
+	[ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+ip="$(get ipaddr 192.168.253.1)"
+port="$(get portal_port 2080)"
+media="$(get media_path "")"
+prefix="${ip%.*}."
+
+json_init
+json_add_boolean enabled "$([ "$(get enabled 0)" = 1 ] && echo 1 || echo 0)"
+json_add_boolean applied "$([ "$(uci -q get network.rickroll.rickroll_managed)" = 1 ] && echo 1 || echo 0)"
+json_add_boolean redirect "$([ -n "$(uci -q get firewall.rickroll_http)" ] && echo 1 || echo 0)"
+json_add_boolean web_up "$(netstat -ln 2> /dev/null | grep -q "$ip:$port " && echo 1 || echo 0)"
+
+json_add_array ssids
+if [ -s "$STATE/running" ]; then
+	# Rotation keeps the names it put on air in RAM (see rotate); they can differ
+	# from the committed config, which is what uci shows.
+	while IFS="$(printf '\t')" read -r idx st name; do
+		[ "$st" = on ] && json_add_string "" "$name"
+	done < "$STATE/running"
+else
+	for s in $(uci -q show wireless | sed -n 's/^wireless\.\(rickroll_ap[0-9]*\)=wifi-iface$/\1/p' | sort -V); do
+		[ "$(uci -q get "wireless.$s.disabled")" = 1 ] && continue
+		json_add_string "" "$(uci -q get "wireless.$s.ssid")"
+	done
+fi
+json_close_array
+
+clients=0
+[ -f /tmp/dhcp.leases ] && clients="$(awk -v p="$prefix" 'index($3, p) == 1' /tmp/dhcp.leases | wc -l)"
+json_add_int clients "$clients"
+
+# The hotplug script keeps a plain counter in this file.
+visits="$(cat "$STATE/visits" 2> /dev/null)"
+case "$visits" in '' | *[!0-9]*) visits=0 ;; esac
+json_add_int visits "$visits"
+
+# "Present" means the same as for the portal: a usable video file (see render).
+real="$("$(dirname "$0")/render" --check-media "$media" 2> /dev/null | sed -n 1p)"
+json_add_string media_path "$media"
+json_add_boolean media_present "$([ -n "$real" ] && echo 1 || echo 0)"
+json_add_int media_bytes "$([ -n "$real" ] && wc -c < "$real" | tr -d ' ' || echo 0)"
+
+json_dump

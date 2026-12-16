@@ -1,0 +1,4 @@
+0 4 * * 1 /usr/sbin/weekly-backup.sh >/dev/null 2>&1
+
+# Daily list refresh
+17 4 * * * /etc/init.d/example reload

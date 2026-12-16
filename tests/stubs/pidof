@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test stub: a process "runs" if $STUB_ROOT/run/<name> exists.
+[ -f "$STUB_ROOT/run/$1" ]

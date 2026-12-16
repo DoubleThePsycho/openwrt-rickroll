@@ -1,0 +1,13 @@
+# Safety net: copyrighted media must never be committed or packaged,
+# even if someone forgets to add their test video to .git/info/exclude.
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.m4v
+
+# SDK build output
+bin/
+build_dir/
+staging_dir/
+tmp/

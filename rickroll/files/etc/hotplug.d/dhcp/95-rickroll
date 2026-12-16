@@ -1,0 +1,29 @@
+#!/bin/sh
+# Count / log new devices that join the decoy network.
+# The device's IP and MAC are used for filtering only; this script never logs or
+# stores them. What it keeps: a visit counter in RAM (/tmp/rickroll/visits) and
+# one syslog line per new device.
+
+[ "$ACTION" = add ] || exit 0
+[ "$(uci -q get rickroll.main.enabled)" = 1 ] || exit 0
+[ "$(uci -q get rickroll.main.log_visitors)" = 0 ] && exit 0
+
+ip="$(uci -q get rickroll.main.ipaddr)"
+ip="${ip:-192.168.253.1}"
+case "$IPADDR" in
+"${ip%.*}".*) ;;
+*) exit 0 ;;
+esac
+
+mkdir -p /tmp/rickroll
+n="$(cat /tmp/rickroll/visits 2> /dev/null)"
+case "$n" in '' | *[!0-9]*) n=0 ;; esac
+echo $((n + 1)) > /tmp/rickroll/visits
+
+if [ "$(uci -q get rickroll.main.log_hostnames)" = 1 ]; then
+	name="$HOSTNAME"
+	{ [ -z "$name" ] || [ "$name" = "*" ]; } && name="Unknown device"
+	logger -t rickroll-visitor "Device: $name"
+else
+	logger -t rickroll-visitor "New device connected"
+fi

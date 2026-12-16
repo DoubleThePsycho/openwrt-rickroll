@@ -1,0 +1,22 @@
+{
+	"luci-app-rickroll": {
+		"description": "Grant access to the Rickroll captive-portal settings",
+		"read": {
+			"uci": [ "rickroll", "wireless" ],
+			"file": {
+				"/etc/rickroll/names.txt": [ "read" ],
+				"/usr/libexec/rickroll/status": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "rickroll" ],
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/etc/rickroll/names.txt": [ "write" ],
+				"/etc/init.d/rickroll rotate": [ "exec" ],
+				"/bin/mkdir -p /etc/luci-uploads": [ "exec" ],
+				"/etc/luci-uploads/*": [ "write" ]
+			}
+		}
+	}
+}

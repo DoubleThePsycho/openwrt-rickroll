@@ -1,0 +1,127 @@
+#!/bin/sh
+# Render the portal page and its 404 handler, and vet the video file.
+#
+# Usage: render OUTDIR TEMPLATE TITLE TEXT BUTTON MEDIA_PATH [PORTAL_HOST]
+#        render --check-media MEDIA_PATH
+#
+# Values are HTML-escaped, so settings can safely contain <, >, ", & etc.
+# The page refers to the video by relative URL ("video"), so it never
+# contains a hardcoded address.
+#
+# With PORTAL_HOST (the router's IP address or a host name that resolves to it), OUTDIR/cgi-bin/portal is also written. uhttpd runs it for
+# every URL that does not exist (phones' connectivity probes: generate_204,
+# hotspot-detect.html, ...) and it answers with a redirect to the portal, so the
+# phone concludes it is behind a captive portal and offers the sign-in page.
+#
+# The video is served to everyone who joins the decoy network, so the file is
+# vetted by what it IS, never by its name (see check_media). Exit status with
+# respect to the video, for both forms: 0 usable, 2 missing, 3 rejected (the
+# reason is printed on stderr).
+
+# check_media PATH -> 0 ok, 2 missing, 3 rejected. On success RESOLVED holds the
+# real path (symbolic links followed) and CTYPE the content type; otherwise
+# REASON says why. An existing file anywhere is fine (a USB stick, /srv, ...);
+# what is refused is anything that is not a plain video file, and the places
+# where the router keeps its secrets.
+check_media() {
+	local p="$1"
+	RESOLVED=""; CTYPE=""; REASON=""
+	[ -n "$p" ] || { REASON="no video path is set"; return 2; }
+	case "$p" in
+	/*) ;;
+	*) REASON="the path must be absolute"; return 3 ;;
+	esac
+	[ "$(printf '%s' "$p" | LC_ALL=C tr -d '\001-\037\177')" = "$p" ] ||
+		{ REASON="the path contains control characters"; return 3; }
+	{ [ -e "$p" ] || [ -L "$p" ]; } || { REASON="file not found"; return 2; }
+
+	RESOLVED="$(readlink -f "$p" 2> /dev/null)"
+	[ -n "$RESOLVED" ] && [ -e "$RESOLVED" ] || { REASON="file not found (broken link?)"; return 2; }
+
+	[ -f "$RESOLVED" ] || { REASON="$RESOLVED is not a regular file"; return 3; }
+	[ -r "$RESOLVED" ] && [ -s "$RESOLVED" ] || { REASON="$RESOLVED is empty or not readable"; return 3; }
+
+	case "$RESOLVED" in
+	/etc/luci-uploads/*) ;;
+	/etc/* | /rom/* | /overlay/* | /root/* | /proc/* | /sys/* | /dev/* | /boot/*)
+		REASON="$RESOLVED is in a system location, not a place for videos"; return 3 ;;
+	esac
+
+	# MP4 / QuickTime (ISO base media: "ftyp" at byte 4) or WebM/Matroska (EBML).
+	if [ "$(head -c 8 "$RESOLVED" | tail -c 4)" = ftyp ]; then
+		CTYPE=video/mp4
+	elif printf '\032\105\337\243' | cmp -s -n 4 - "$RESOLVED"; then
+		CTYPE=video/webm
+	else
+		REASON="$RESOLVED is not an MP4 or WebM video (checked the file contents, not the name)"
+		return 3
+	fi
+	return 0
+}
+
+if [ "$1" = --check-media ]; then
+	check_media "$2"
+	rc=$?
+	if [ "$rc" -eq 0 ]; then
+		printf '%s\n%s\n' "$RESOLVED" "$CTYPE"
+	else
+		echo "render: $REASON" >&2
+	fi
+	exit "$rc"
+fi
+
+OUT="$1"
+TEMPLATE="$2"
+TITLE="$3"
+TEXT="$4"
+BUTTON="$5"
+MEDIA="$6"
+PORTAL_HOST="$7"
+
+[ -n "$OUT" ] && [ -f "$TEMPLATE" ] || {
+	echo "usage: render OUTDIR TEMPLATE TITLE TEXT BUTTON MEDIA_PATH [PORTAL_HOST]" >&2
+	exit 1
+}
+
+# HTML-escape, then escape for use as a sed replacement ( \ | & ).
+esc() {
+	printf '%s' "$1" |
+		sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' |
+		sed -e 's/[\\|&]/\\&/g'
+}
+
+mkdir -p "$OUT" || exit 1
+
+sed -e "s|@TITLE@|$(esc "$TITLE")|g" \
+    -e "s|@TEXT@|$(esc "$TEXT")|g" \
+    -e "s|@BUTTON@|$(esc "$BUTTON")|g" \
+    "$TEMPLATE" > "$OUT/index.html" || exit 1
+
+if [ -n "$PORTAL_HOST" ]; then
+	case "$PORTAL_HOST" in
+	*[!0-9A-Za-z.-]*) echo "render: bad PORTAL_HOST: $PORTAL_HOST" >&2; exit 1 ;;
+	esac
+	mkdir -p "$OUT/cgi-bin" || exit 1
+	cat > "$OUT/cgi-bin/portal" << EOF
+#!/bin/sh
+# 404 handler: send every unknown URL to the portal page.
+printf 'Status: 302 Found\r\nLocation: http://$PORTAL_HOST/\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n'
+EOF
+	chmod +x "$OUT/cgi-bin/portal"
+fi
+
+# The video is served by a ucode handler (media.uc, see uhttpd's ucode_prefix)
+# that supports byte ranges, which uhttpd's static handler does not and iOS
+# Safari needs. The handler learns which file to serve from media.path (line 1:
+# the resolved real path, line 2: the content type), which lives next to (not
+# inside) the web root so it is not downloadable.
+MEDIA_PATH_FILE="$(dirname "$OUT")/media.path"
+check_media "$MEDIA"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+	printf '%s\n%s\n' "$RESOLVED" "$CTYPE" > "$MEDIA_PATH_FILE" || exit 1
+else
+	rm -f "$MEDIA_PATH_FILE"
+	echo "render: video '$MEDIA' not used: $REASON" >&2
+fi
+exit "$rc"

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>@TITLE@</title>
+
+    <style>
+        * { box-sizing: border-box; }
+
+        html, body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            background: #111;
+            color: #fff;
+            font-family: system-ui, sans-serif;
+        }
+
+        #landing {
+            display: flex;
+            width: 100%;
+            height: 100%;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 24px;
+        }
+
+        .box { width: min(420px, 100%); }
+
+        button {
+            width: 100%;
+            margin-top: 20px;
+            padding: 16px;
+            border: 0;
+            border-radius: 8px;
+            font-size: 18px;
+            cursor: pointer;
+        }
+
+        video {
+            display: none;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            background: #000;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="landing">
+        <div class="box">
+            <h1>@TITLE@</h1>
+            <p id="text">@TEXT@</p>
+            <button id="continue">@BUTTON@</button>
+        </div>
+    </div>
+
+    <video id="rick" playsinline loop preload="auto">
+        <source src="video" type="video/mp4">
+    </video>
+
+    <script>
+        const button = document.getElementById('continue');
+        const landing = document.getElementById('landing');
+        const video = document.getElementById('rick');
+
+        video.addEventListener('error', () => {
+            video.style.display = 'none';
+            landing.style.display = 'flex';
+            document.getElementById('text').textContent =
+                'Verification is temporarily unavailable. Please try again later.';
+        }, true);
+
+        button.addEventListener('click', async () => {
+            landing.style.display = 'none';
+            video.style.display = 'block';
+
+            try {
+                await video.play();
+            } catch {
+                video.controls = true;
+            }
+        });
+    </script>
+</body>
+</html>

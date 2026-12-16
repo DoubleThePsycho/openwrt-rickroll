@@ -1,0 +1,14 @@
+#!/bin/sh
+# Test stub for /etc/init.d/<service>. Copied once per service name.
+svc="$(basename "$0")"
+echo "initd $svc $*" >> "$STUB_ROOT/calls.log"
+case "$svc:$1" in
+opennds:start | opennds:restart)
+	mkdir -p "$STUB_ROOT/run"
+	: > "$STUB_ROOT/run/opennds"
+	;;
+opennds:stop)
+	rm -f "$STUB_ROOT/run/opennds"
+	;;
+esac
+exit 0

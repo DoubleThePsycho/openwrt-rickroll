@@ -1,0 +1,3 @@
+config opennds 'setup'
+	option gatewayinterface 'br-lan'
+	option gatewayname 'Guest Portal'
