@@ -48,6 +48,12 @@ fail() {
 . /usr/libexec/rickroll/isolation.sh
 take_lock || { echo "rotate: another rickroll operation is running" >&2; exit 1; }
 
+# Before anything else can end the run: bad settings, a disabled rickroll or
+# somebody's pending edit must not leave joinable networks without isolation.
+# (In "stage" mode apply, which called, is doing this itself.)
+[ "$MODE" = stage ] || enforce_isolation ||
+	fail "the firewall is not isolating the decoy network; not rotating"
+
 [ "$(get enabled 0)" = 1 ] || { echo "rotate: rickroll is not enabled" >&2; exit 2; }
 if [ ! -f "$NAMES" ]; then
 	# apply still sets everything up, with placeholder names
@@ -68,9 +74,6 @@ case "$radio" in
 esac
 [ "$MODE" = stage ] || [ -z "$(foreign_changes wireless)" ] ||
 	fail "/etc/config/wireless has uncommitted changes that rickroll did not make; not rotating"
-
-[ "$MODE" = stage ] || enforce_isolation ||
-	fail "the firewall is not isolating the decoy network; not rotating"
 
 mkdir -p "$TMP" || fail "cannot create $TMP"
 

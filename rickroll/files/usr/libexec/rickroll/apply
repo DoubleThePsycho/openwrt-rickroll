@@ -32,8 +32,9 @@
 #    validated before the first uci change; a refused run leaves the working
 #    setup alone.
 #  * One operation at a time: apply, remove and rotate share a lock.
-#  * SSIDs are only added to a firewall that is seen to isolate them, and are
-#    taken off air before that isolation is removed. If it goes missing anyway,
+#  * SSIDs are only added to a firewall that is seen to isolate them (which
+#    includes our own restriction chains, see isolation.sh), and are taken off
+#    air before that isolation is removed. If it goes missing anyway,
 #    the decoy traffic is blocked (see isolation.sh).
 #  * The portal page and video being served are only replaced after a run that
 #    succeeded.
@@ -430,6 +431,11 @@ conflicts() {
 
 	check_settings || bad=1
 
+	if [ -e "$GUARD_FILE" ] && ! guard_ours; then
+		log "refusing to apply: $GUARD_FILE exists but was not written by rickroll"
+		bad=1
+	fi
+
 	radio="$(get radio radio0)"
 	case "$radio" in
 	'' | *[!A-Za-z0-9_]*) log "refusing to apply: radio '$radio' is not a valid radio name"; bad=1 ;;
@@ -588,6 +594,25 @@ cron_update() {
 }
 
 # --- creation -----------------------------------------------------------
+
+# write_guard PORTAL_PORT -> put the guest restrictions where fw4 loads them
+# from (see isolation.sh). A file that fw4 cannot load would stop the whole
+# firewall at the next boot, so it is checked at once.
+write_guard() {
+	local new="$GUARD_FILE.new"
+	mkdir -p "${GUARD_FILE%/*}" && guard_file "$1" > "$new" ||
+		{ log "failed to write $GUARD_FILE"; return 1; }
+	if cmp -s "$new" "$GUARD_FILE"; then
+		rm -f "$new"
+		return 0
+	fi
+	need_reload firewall && mv -f "$new" "$GUARD_FILE" ||
+		{ log "failed to write $GUARD_FILE"; return 1; }
+	fw4 -q check && return 0
+	rm -f "$GUARD_FILE"
+	log "failed: the firewall does not accept rickroll's guest restrictions (see 'fw4 check')"
+	return 1
+}
 
 # The decoy SSIDs (names are filled in by rotate).
 add_wifi() {
@@ -795,13 +820,14 @@ wait_off_air() {
 # Teardown order matters: the SSIDs go first, and their isolation (firewall zone,
 # network) stays until netifd confirms that none of them is on air.
 do_remove() {
-	local managed=0 air
+	local managed=0 guard=0 air
 	ENABLED=0
 	UCI_FAILED=0
 	have_managed && managed=1
+	guard_ours && guard=1
 	air="$(decoy_ssids)"
 
-	if [ "$managed" = 1 ] || [ -s "$PENDING" ] || [ -n "$air" ]; then
+	if [ "$managed" = 1 ] || [ "$guard" = 1 ] || [ -s "$PENDING" ] || [ -n "$air" ]; then
 		# Also before retrying a reload that failed earlier: a reload activates
 		# whatever is pending.
 		no_foreign_changes || return 1
@@ -824,6 +850,9 @@ do_remove() {
 		[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
 		# network last: it carries the marker that identifies the rest as ours.
 		commit_changes firewall uhttpd dhcp network || { discard; return 1; }
+	fi
+	if [ "$guard" = 1 ]; then
+		need_reload firewall && rm -f "$GUARD_FILE" || { log "failed to remove $GUARD_FILE"; return 1; }
 	fi
 	cron_update || return 1
 	reload_pending || return 1
@@ -848,6 +877,7 @@ activate() {
 	UCI_FAILED=0
 	apply_uci "$wifi"
 	[ "$UCI_FAILED" = 0 ] || { discard; return 1; }
+	write_guard "$(get portal_port 2080)" || { discard; return 1; }
 	# network first (it carries the marker), wireless last (SSIDs appear only
 	# once everything they rely on is saved).
 	commit_changes network firewall dhcp uhttpd wireless || { discard; return 1; }

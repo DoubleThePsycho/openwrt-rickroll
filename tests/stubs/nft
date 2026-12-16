@@ -31,6 +31,14 @@ case "$*" in
 	grep -qx forward "$fw" && echo 'jump accept_to_lan comment "!fw4: Accept rickroll to lan forwarding"'
 	echo 'jump reject_to_rickroll'
 	;;
+"list chain inet fw4 rickroll_guard_input" | "list chain inet fw4 rickroll_guard_forward")
+	grep -qx guard "$fw" 2> /dev/null || exit 1
+	echo "table inet fw4 {"
+	echo "	chain $5 {"
+	sed -n "/^chain $5 {\$/,/^}\$/p" "$STUB_ROOT/run/guard.nft" | sed '1d;$d; s/^/	/; s/priority -10/priority filter - 10/'
+	echo "	}"
+	echo "}"
+	;;
 "-f -")
 	cat > /dev/null
 	[ "${STUB_NFT_FAIL:-0}" = 1 ] && exit 1

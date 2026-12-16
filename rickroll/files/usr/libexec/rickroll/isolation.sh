@@ -9,6 +9,65 @@
 
 fw4_chain() { nft list chain inet fw4 "$1" 2> /dev/null; }
 
+# The restrictions on guests are our own chains: DHCP, DNS and the portal, and
+# nothing forwarded. fw4 includes this file in its table on every load (at boot
+# and after a firewall restart too). A reject in any base chain is final, so no
+# rule elsewhere gets a guest past them: not an earlier global accept, another
+# zone, an extra rule in our zone, or a port forward.
+GUARD_FILE=/etc/nftables.d/rickroll.nft
+GUARD_MARK='# Written by rickroll and removed with the decoy networks. Do not edit.'
+
+# guard_rules input|forward PORT -> that chain's rules, spelled as nft prints them
+guard_rules() {
+	case "$1" in
+	input)
+		cat << EOF
+type filter hook input priority -10; policy accept;
+iifname != "br-rickroll" return
+meta nfproto ipv4 udp dport 67 accept
+meta l4proto { tcp, udp } th dport 53 accept
+ct status dnat tcp dport $2 accept
+meta l4proto tcp reject with tcp reset
+reject
+EOF
+		;;
+	forward)
+		cat << 'EOF'
+type filter hook forward priority -10; policy accept;
+iifname "br-rickroll" meta l4proto tcp reject with tcp reset
+iifname "br-rickroll" reject
+oifname "br-rickroll" reject
+EOF
+		;;
+	esac
+}
+
+# guard_file PORTAL_PORT -> the content of $GUARD_FILE
+guard_file() {
+	local c
+	echo "$GUARD_MARK"
+	for c in input forward; do
+		echo "chain rickroll_guard_$c {"
+		guard_rules "$c" "$1" | sed 's/^/	/'
+		echo "}"
+	done
+}
+
+guard_ours() { [ "$(sed -n 1p "$GUARD_FILE" 2> /dev/null)" = "$GUARD_MARK" ]; }
+
+guard_normalise() {
+	sed 's/^[[:space:]]*//; s/priority [^;]*;/priority;/; s/tcp dport [0-9][0-9]* accept/tcp dport PORT accept/'
+}
+
+# 0 if both chains are LOADED exactly as written (whatever the portal port).
+guard_loaded() {
+	local c
+	for c in input forward; do
+		[ "$(fw4_chain "rickroll_guard_$c" | sed '1,2d; /^[[:space:]]*}/d' | guard_normalise)" = \
+			"$(guard_rules "$c" 1 | guard_normalise)" ] || return 1
+	done
+}
+
 # 0 if the jump into our zone is the ONLY thing the chain does with br-rickroll.
 # Another zone that also claims the bridge (or its network) comes out as a jump
 # of its own, possibly ahead of ours.
@@ -17,10 +76,12 @@ ours_only() {
 		"iifname \"br-rickroll\" jump ${1}_rickroll" ]
 }
 
-# 0 if br-rickroll is in our zone and no other, the zone rejects everything by
-# default, and nothing lets its clients through to another network.
+# 0 if our restrictions are loaded, br-rickroll is in our zone and no other, the
+# zone rejects everything by default, and nothing in it forwards to another
+# network.
 isolated() {
 	local rules
+	guard_loaded || return 1
 	ours_only input || return 1
 	ours_only forward || return 1
 	case "$(fw4_chain input_rickroll)" in *'jump reject_from_rickroll'*) ;; *) return 1 ;; esac

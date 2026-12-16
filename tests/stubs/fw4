@@ -1,5 +1,6 @@
 #!/bin/sh
 # Test stub for `fw4 -q check`: STUB_FW_CHECK_FAIL=1 says the configuration does
-# not load.
+# not load, STUB_FW_REJECT_GUARD=1 that it does not with our nftables.d file.
 [ "$*" = "-q check" ] || { echo "fw4 stub: unexpected arguments: $*" >&2; exit 2; }
+[ "${STUB_FW_REJECT_GUARD:-0}" = 1 ] && [ -f "$STUB_ROOT/etc/nftables.d/rickroll.nft" ] && exit 1
 [ "${STUB_FW_CHECK_FAIL:-0}" != 1 ]

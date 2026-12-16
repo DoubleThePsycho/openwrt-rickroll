@@ -80,7 +80,8 @@ new_sandbox() {
 	ROOT="$WORK/$1"
 	rm -rf "$ROOT"
 	mkdir -p "$ROOT/etc/config" "$ROOT/etc/init.d" "$ROOT/etc/crontabs" "$ROOT/tmp" \
-		"$ROOT/run" "$ROOT/proc/sys/kernel/random" "$ROOT/usr/share/libubox" "$ROOT/media"
+		"$ROOT/run" "$ROOT/proc/sys/kernel/random" "$ROOT/usr/share/libubox" "$ROOT/media" \
+		"$ROOT/etc/nftables.d"
 
 	for f in network wireless dhcp firewall uhttpd opennds; do
 		cp "$HERE/fixtures/$f" "$ROOT/etc/config/$f"
@@ -171,6 +172,7 @@ line_of() { # first line number in calls.log containing $1
 }
 
 ORIG_PATH="$PATH"
+GUARD_REL=etc/nftables.d/rickroll.nft # relative to the sandbox
 
 # ================================================================ scenarios
 
@@ -1166,6 +1168,7 @@ eq "remove: exit code" 0 "$RC"
 absent "no /tmp/rickroll left" "$ROOT/tmp/rickroll"
 flock -n "$ROOT/tmp/rickroll.flock" true && pass || fail "no lock held"
 absent "no signature left" "$ROOT/etc/rickroll/applied.sig"
+absent "no nftables file left" "$ROOT/etc/nftables.d/rickroll.nft"
 eq "only the empty lock file in /tmp" "rickroll.flock" "$(ls "$ROOT/tmp" | grep rickroll)"
 run_apply remove
 eq "removing twice is fine" 0 "$RC"
@@ -1767,6 +1770,7 @@ for how in STUB_WIFI_FAIL STUB_NETIFD_STUCK STUB_UBUS_FAIL; do
 	run_apply apply
 	eq "exit 1" 1 "$RC"
 	eq "... the firewall zone stays" rickroll "$(uci -q get firewall.rickroll_zone.name)"
+	exists "... and the guest restrictions" "$ROOT/etc/nftables.d/rickroll.nft"
 	eq "... and the network" 1 "$(uci -q get network.rickroll.rickroll_managed)"
 	hasnt "... firewall not reloaded" "$(calls)" "initd firewall"
 	hasnt "... network not reloaded" "$(calls)" "initd network"
@@ -1778,6 +1782,7 @@ for how in STUB_WIFI_FAIL STUB_NETIFD_STUCK STUB_UBUS_FAIL; do
 	eq "retry succeeds" 0 "$RC"
 	eq "... off air" 0 "$(on_air_count)"
 	unset_uci "... zone removed" firewall.rickroll_zone
+	absent "... restrictions removed" "$ROOT/etc/nftables.d/rickroll.nft"
 	never_exposed "retry"
 done
 
@@ -1864,6 +1869,95 @@ run_apply apply
 unset STUB_FAIL_INITD
 eq "a failing run after a reboot" 1 "$RC"
 has "... still provides a page, there being none to keep" "$(page)" "Later"
+
+# ---------------------------------------------- restrictions no other rule can undo
+
+scenario "guest restrictions are chains of our own, loaded before any SSID"
+new_sandbox guard
+G="$ROOT/$GUARD_REL"
+enable
+run_apply apply
+eq "applied" 0 "$RC"
+has "written" "$(cat "$G")" "chain rickroll_guard_input"
+has "... only the portal port, and only when redirected" "$(cat "$G")" "ct status dnat tcp dport 2080 accept"
+has "... nothing forwarded" "$(cat "$G")" 'iifname "br-rickroll" reject'
+eq "... and loaded" 1 "$(grep -cx guard "$ROOT/run/fw4")"
+never_exposed "activation"
+ucfg rickroll.main.portal_port=2099 > /dev/null
+run_apply apply
+eq "portal port change applies" 0 "$RC"
+has "... and reaches the restrictions" "$(cat "$G")" "ct status dnat tcp dport 2099 accept"
+never_exposed "port change"
+
+scenario "a firewall that does not include the restrictions: no SSIDs"
+new_sandbox guard-noinclude
+enable
+export STUB_FW_NOINCLUDE=1
+run_apply apply
+unset STUB_FW_NOINCLUDE
+eq "exit 1" 1 "$RC"
+eq "... none on air" 0 "$(on_air_count)"
+eq "... none configured" 0 "$(managed_ifaces)"
+never_exposed "not included"
+
+scenario "loaded restrictions that are not as written are not isolation"
+new_sandbox guard-altered
+enable
+run_apply apply
+sed -i 's/^\(\t*\)iifname != "br-rickroll" return/&\n\1tcp dport 22 accept/' "$ROOT/run/guard.nft"
+run_rotate
+eq "rotate refuses" 1 "$RC"
+exists "... and blocks" "$ROOT/run/block"
+run_apply apply
+eq "apply loads them again" 0 "$RC"
+absent "... block lifted" "$ROOT/run/block"
+hasnt "... as written" "$(cat "$ROOT/run/guard.nft")" "dport 22"
+
+scenario "restrictions the firewall does not accept are not left behind"
+new_sandbox guard-rejected
+enable
+export STUB_FW_REJECT_GUARD=1
+run_apply apply
+unset STUB_FW_REJECT_GUARD
+eq "exit 1" 1 "$RC"
+absent "... file removed, so the firewall still loads at boot" "$ROOT/$GUARD_REL"
+eq "... no SSIDs" 0 "$(managed_ifaces)"
+eq "... nothing left staged" "" "$(pending)"
+run_apply apply
+eq "the retry succeeds" 0 "$RC"
+
+scenario "a file of that name that rickroll did not write is left alone"
+new_sandbox guard-foreign
+printf 'chain mine {\n}\n' > "$ROOT/$GUARD_REL"
+enable
+run_apply apply
+refuse "foreign nftables file"
+run_apply remove
+eq "... not removed by teardown" "chain mine {" "$(sed -n 1p "$ROOT/$GUARD_REL")"
+
+# rotate has several ways to stop early; none may come before the isolation check
+for why in disabled ssid_count radio foreign-pending no-names; do
+	scenario "isolation lost, and rotate would stop early ($why): still enforced"
+	new_sandbox "early-$why"
+	enable
+	run_apply apply
+	case "$why" in
+	disabled) ucfg rickroll.main.enabled=0 > /dev/null ;;
+	ssid_count) ucfg rickroll.main.ssid_count=99 > /dev/null ;;
+	radio) ucfg "rickroll.main.radio=no such" > /dev/null ;;
+	foreign-pending) uci set wireless.default_radio0.ssid=Draft ;;
+	no-names) rm "$ROOT/etc/rickroll/names.txt" ;;
+	esac
+	lose_firewall
+	before="$(committed_sum)"
+	: > "$ROOT/calls.log"
+	run_rotate
+	eq "rotate fails" 1 "$RC"
+	exists "... the decoy traffic is blocked" "$ROOT/run/block"
+	has "... for that reason" "$(cat "$ROOT/out.txt")" "not isolating"
+	hasnt "... no radio reload" "$(calls)" "wifi"
+	eq "... nothing committed" "$before" "$(committed_sum)"
+done
 
 scenario "shell syntax of every script"
 for f in "$REPO"/rickroll/files/usr/libexec/rickroll/* "$REPO/rickroll/files/etc/init.d/rickroll" \

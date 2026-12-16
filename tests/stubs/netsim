@@ -31,6 +31,12 @@ fw4)
 	[ "$("$here/uci" -q get firewall.rickroll_zone.name)" = rickroll ] &&
 		[ "$("$here/uci" -q get firewall.rickroll_zone.device)" = br-rickroll ] &&
 		echo zone >> "$fw"
+	# the include of /etc/nftables.d/*.nft (STUB_FW_NOINCLUDE=1: a fw4 without it)
+	rm -f "$STUB_ROOT/run/guard.nft"
+	if [ -f "$STUB_ROOT/etc/nftables.d/rickroll.nft" ] && [ "${STUB_FW_NOINCLUDE:-0}" != 1 ]; then
+		cp "$STUB_ROOT/etc/nftables.d/rickroll.nft" "$STUB_ROOT/run/guard.nft"
+		echo guard >> "$fw"
+	fi
 	for s in $("$here/uci" -q show firewall | sed -n 's/^firewall\.\([^.=]*\)=forwarding$/\1/p'); do
 		[ "$("$here/uci" -q get "firewall.$s.src")" = rickroll ] && echo forward >> "$fw"
 	done
@@ -41,7 +47,7 @@ fw4)
 esac
 
 if grep -q "	rickroll_ap" "$air" 2> /dev/null && [ ! -f "$STUB_ROOT/run/block" ]; then
-	if ! grep -qx zone "$fw" 2> /dev/null || grep -Eqx 'forward|shared' "$fw"; then
+	if ! grep -qx zone "$fw" 2> /dev/null || ! grep -qx guard "$fw" || grep -Eqx 'forward|shared' "$fw"; then
 		echo "after $1" >> "$STUB_ROOT/run/exposed"
 	fi
 fi
