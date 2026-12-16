@@ -1,0 +1,104 @@
+# Tests and builds every push. A tag v<version>-r<release> (which must match
+# both Makefiles) additionally creates a DRAFT release with the packages and
+# their checksums; publishing it is a manual step.
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (${{ matrix.shell }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [bash, dash]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: LuCI view and portal page (Node)
+        run: |
+          node tests/luci-view.test.js
+          node tests/portal.test.js
+      - name: Package scripts
+        run: SH=${{ matrix.shell }} bash tests/run.sh
+
+  build:
+    name: Build packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          value() { sed -n "s/^$2:=//p" "$1/Makefile"; }
+          version="$(value rickroll PKG_VERSION)-r$(value rickroll PKG_RELEASE)"
+          luci="$(value luci-app-rickroll PKG_VERSION)-r$(value luci-app-rickroll PKG_RELEASE)"
+          if [ "$version" != "$luci" ]; then
+            echo "::error::rickroll is $version but luci-app-rickroll is $luci"; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the Makefiles (v$version)"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: openwrt/gh-action-sdk@7fc2640243284ecc44f4a9c3f749a61746ee02cb # v11
+        env:
+          ARCH: aarch64_cortex-a53-25.12.5
+          FEEDNAME: rickroll
+          PACKAGES: rickroll luci-app-rickroll
+      - name: Collect the packages and checksums
+        run: |
+          mkdir dist
+          for p in rickroll luci-app-rickroll; do
+            file="$(find bin -name "$p-$VERSION.apk" -print -quit)"
+            if [ -z "$file" ]; then
+              echo "::error::$p-$VERSION.apk was not built"; exit 1
+            fi
+            cp "$file" dist/
+          done
+          cd dist
+          sha256sum -- *.apk > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Verify the checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.apk dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Install, upgrade and uninstall instructions: see the README. Verify the downloads with \`sha256sum -c SHA256SUMS\`. The packages are unsigned."
